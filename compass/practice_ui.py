@@ -25,10 +25,11 @@ class PracticeBus(QObject):
 class PracticePage(QWidget):
     changed = Signal()
 
-    def __init__(self, config, context, transport, available, parent=None):
+    def __init__(self, config, context, transport, available, parent=None, refresh_config=None):
         super().__init__(parent)
         self.get_config, self.get_context = config, context
         self.transport, self.available = transport, available
+        self.refresh_config = refresh_config
         self.session = PracticeSession()
         self.epoch = 0
         self.audio_epoch = 0
@@ -203,14 +204,14 @@ class PracticePage(QWidget):
         try:
             resume, job = self.get_context()
             config = self.get_config()
-            if not config.google_key:
-                raise CoachError("Add your Google API key in API & audio.")
+            if not config.has_ai_credential():
+                raise CoachError("Add an API key or sign in with ChatGPT / Google in API & audio.")
             self.session.begin(resume, job, self.focus.currentText(), self.difficulty.currentText(), self.count.value())
         except Exception as exc:
             self.status.setText(str(exc)); return
         self.feedback.clear(); self.answer.clear(); self.question.setText("Preparing your questions…")
         focus, difficulty, count = self.session.focus, self.session.difficulty, self.session.count
-        self.launch("questions", lambda cancel: generate_questions(config, resume, job, focus,
+        self.launch("questions", lambda cancel, cfg: generate_questions(cfg, resume, job, focus,
                     difficulty, count, cancel, self.transport))
 
     def launch(self, kind, work):
@@ -224,13 +225,19 @@ class PracticePage(QWidget):
         self.deadline.start(REQUEST_SECONDS * 1000)
         self.update_controls()
         def run():
+            active_cfg = config
             try:
-                value = work(cancel)
+                if self.refresh_config is not None:
+                    active_cfg = self.refresh_config(active_cfg)
+                value = work(cancel, active_cfg)
                 if not self.closed:
                     self.bus.done.emit(epoch, kind, value)
             except Exception as exc:
                 if not self.closed:
-                    self.bus.failed.emit(epoch, kind, safe_error(exc, config.google_key, config.deepgram_key))
+                    self.bus.failed.emit(
+                        epoch, kind,
+                        safe_error(exc, active_cfg.google_key, active_cfg.active_secret(), active_cfg.deepgram_key),
+                    )
         threading.Thread(target=run, daemon=True, name=f"practice:{kind}:{epoch}").start()
 
     def on_done(self, epoch, kind, value):
@@ -278,8 +285,8 @@ class PracticePage(QWidget):
             self.status.setText(str(exc)); return
         self.stop_speech()
         self.submitted_answer = answer
-        session, config, question = self.session, self.get_config(), self.session.current.copy()
-        self.launch("feedback", lambda cancel: score_answer(config, session.resume, session.job, question,
+        session, question = self.session, self.session.current.copy()
+        self.launch("feedback", lambda cancel, cfg: score_answer(cfg, session.resume, session.job, question,
                     answer, session.difficulty, cancel, self.transport))
 
     def show_question(self):

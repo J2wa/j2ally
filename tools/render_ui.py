@@ -47,6 +47,13 @@ def main():
             workspace.browser.verticalScrollBar().setValue(0)
             window.grab().save(str(output / filename))
 
+        # Setup / Subscription Mode screenshot (ChatGPT Plus/Pro view)
+        window.theme_choice.setCurrentText('Dark')
+        window.set_provider_mode('chatgpt_subscription')
+        window.go(0)
+        for _ in range(4): app.processEvents()
+        window.grab().save(str(output / 'setup-subscription.png'))
+
         # Partnership Meeting Hub screenshot
         window.theme_choice.setCurrentText('Dark')
         window.partnership.partner_name.setText('Northstar Cloud Systems')
@@ -61,6 +68,19 @@ def main():
         window.settings_search.setText('appearance')
         for _ in range(3): app.processEvents()
         window.grab().save(str(output / 'settings.png'))
+
+        # Ghostly-inspired Stealth Overlay HUD screenshot
+        window.set_shell('Overlay')
+        window.resize(860, 560)
+        window.mic_devices.addItem('Microphone: USB Studio Mic [default]', {'index': 9, 'name': 'USB Studio Mic', 'rate': 48000, 'channels': 1, 'loopback': False, 'default': True})
+        window.mic_devices.setCurrentIndex(1)
+        window.meter.setValue(68)
+        window.mic_level_value = 44
+        window.overlay.sync()
+        for _ in range(4): app.processEvents()
+        window.grab().save(str(output / 'overlay-stealth.png'))
+        window.set_shell('Standard')
+
         window.go(2); window.mini_action.setChecked(True)
         for _ in range(3): app.processEvents()
         window.mini_browser.verticalScrollBar().setValue(0)

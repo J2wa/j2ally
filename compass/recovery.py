@@ -72,14 +72,26 @@ def stream_with_fallback(config, prompt, on_text, cancel=None, *, enabled=True,
     the same answer entry. All attempts failing retains the longest partial with a warning.
     Cancellation, validation/auth errors and provider blocks never trigger fallbacks.
     """
-    stream = stream or stream_google
+    is_openai = hasattr(config, "is_openai") and config.is_openai()
+    if stream is None:
+        if is_openai:
+            from .openai_provider import stream_openai
+            stream = stream_openai
+        else:
+            stream = stream_google
     extra = {"system_prompt": system_prompt} if system_prompt is not None else {}
     if not enabled:
         return stream(config, prompt, on_text, cancel, screenshot=screenshot,
                       timing=timing, transport=transport, **extra)
     selected = config.google_model.removeprefix("models/").strip()
-    if not config.google_key or not re.fullmatch(r"gemini-[A-Za-z0-9._-]+", selected):
-        raise CoachError("Paste a Google AI Studio key and select a Gemini model.")
+    has_cred = config.has_ai_credential() if hasattr(config, "has_ai_credential") else bool(config.google_key)
+    valid_model = bool(re.fullmatch(r"[A-Za-z0-9._:/-]+", selected)) if is_openai else bool(re.fullmatch(r"gemini-[A-Za-z0-9._-]+", selected))
+    if not has_cred or not valid_model:
+        raise CoachError(
+            "Sign in with ChatGPT (or paste an OpenAI API key) and select a model."
+            if is_openai
+            else "Paste a Google AI Studio key (or sign in with Google) and select a Gemini model."
+        )
     if screenshot and len(screenshot) > 12 * 1024 * 1024:
         raise CoachError("Screenshot is too large. Use a smaller screen resolution.")
     deadline = clock() + TOTAL_SECONDS
@@ -134,7 +146,7 @@ def stream_with_fallback(config, prompt, on_text, cancel=None, *, enabled=True,
             if child.is_set() or clock() >= deadline:
                 raise GenerationError("Answer attempt timed out.", "timeout")
             if not result.strip():
-                raise GenerationError("Google returned no answer.", "empty")
+                raise GenerationError("Model returned no answer.", "empty")
             record["outcome"] = "complete"
             announce("complete", record)
             return result
@@ -171,14 +183,32 @@ def stream_with_fallback(config, prompt, on_text, cancel=None, *, enabled=True,
                 lookup_timer.daemon = True
                 lookup_timer.start()
                 try:
-                    catalog = (discover or list_google_models)(config.google_key, transport=transport,
-                        cancel=lookup, timeout=(min(3, lookup_seconds / 2), min(3, lookup_seconds / 2)), max_pages=3)
+                    if is_openai:
+                        from .openai_provider import list_openai_models, OPENAI_BACKUP_MODELS
+                        catalog = (discover or list_openai_models)(
+                            config.active_secret(),
+                            transport=transport,
+                            cancel=lookup,
+                            timeout=(min(3, lookup_seconds / 2), min(3, lookup_seconds / 2)),
+                        )
+                    else:
+                        kw = {"auth_token": config.auth_token, "project_id": config.google_project} if getattr(config, "provider", "") == "gemini_oauth" else {}
+                        catalog = (discover or list_google_models)(config.google_key, transport=transport,
+                            cancel=lookup, timeout=(min(3, lookup_seconds / 2), min(3, lookup_seconds / 2)), max_pages=3, **kw)
                 except (CoachError, requests.RequestException):
-                    catalog = list(BACKUP_MODELS)
+                    if is_openai:
+                        from .openai_provider import OPENAI_BACKUP_MODELS
+                        catalog = list(OPENAI_BACKUP_MODELS)
+                    else:
+                        catalog = list(BACKUP_MODELS)
                 finally:
                     lookup_timer.cancel()
                 cancelled()
-            alternatives = fallback_models(selected, catalog)
+            if is_openai:
+                from .openai_provider import fallback_openai_models
+                alternatives = fallback_openai_models(selected, catalog)
+            else:
+                alternatives = fallback_models(selected, catalog)
             # Single-model accounts still get one attempt with relaxed formatting/settings.
             if alternatives:
                 plans.extend((m, True) for m in alternatives)
@@ -195,4 +225,4 @@ def stream_with_fallback(config, prompt, on_text, cancel=None, *, enabled=True,
         return result
     announce("exhausted", final)
     raise CoachError(f"No answer after {len(attempts)} attempt(s) ({last_kind}). "
-                     "Check your internet connection, model access and Google quota in API & audio.")
+                     "Check your internet connection, model access, and account plan/quota in API & audio.")

@@ -34,12 +34,30 @@ class ApiConfig:
     deepgram_model: str = "nova-3"
     language: str = "en"
     speed: str = "Fast"
+    provider: str = "gemini_api"
+    auth_token: str = field(default="", repr=False)
+    google_project: str = ""
+
+    def is_openai(self) -> bool:
+        return self.provider in ("chatgpt_subscription", "openai_api")
+
+    def is_subscription_oauth(self) -> bool:
+        return self.provider in ("chatgpt_subscription", "gemini_oauth")
+
+    def active_secret(self) -> str:
+        return self.auth_token if self.is_subscription_oauth() else self.google_key
+
+    def has_ai_credential(self) -> bool:
+        return bool(self.active_secret().strip())
 
     def google_signature(self) -> str:
-        return signature(self.google_key, self.google_model)
+        return signature(self.provider, self.google_key, self.auth_token, self.google_model, self.google_project)
 
     def audio_signature(self, device: dict | None) -> str:
         return signature(self.deepgram_key, self.deepgram_model, self.language, device)
+
+    def audio_credentials_signature(self) -> str:
+        return signature(self.deepgram_key, self.deepgram_model, self.language)
 
 
 def signature(*values) -> str:
@@ -50,10 +68,35 @@ def signature(*values) -> str:
 class Preflight:
     google: str | None = None
     audio: str | None = None
+    audio_credentials: str | None = None
+    approved_devices: set[str] = field(default_factory=set)
+
+    def approve_audio(self, config: ApiConfig, *devices: dict | None):
+        """Approve all supplied audio devices once at least one input passes testing."""
+        valid = [d for d in devices if d is not None]
+        self.audio_credentials = config.audio_credentials_signature()
+        self.approved_devices = {signature(d) for d in valid}
+        primary = next((d for d in valid if d.get("loopback")), valid[0] if valid else None)
+        self.audio = config.audio_signature(primary) if primary is not None else None
+
+    def is_audio_approved(self, config: ApiConfig, *devices: dict | None) -> bool:
+        valid = [d for d in devices if d is not None]
+        if not valid:
+            return False
+        if any(self.audio == config.audio_signature(d) for d in valid):
+            return True
+        if self.audio_credentials != config.audio_credentials_signature():
+            return False
+        return any(signature(d) in self.approved_devices for d in valid)
+
+    def clear_audio(self):
+        self.audio = None
+        self.audio_credentials = None
+        self.approved_devices.clear()
 
     def ready(self, config: ApiConfig, device: dict | None) -> bool:
         return bool(device and self.google == config.google_signature()
-                    and self.audio == config.audio_signature(device))
+                    and self.is_audio_approved(config, device))
 
 
 def safe_error(error: Exception, *keys: str) -> str:
@@ -62,17 +105,28 @@ def safe_error(error: Exception, *keys: str) -> str:
         if key:
             text = text.replace(key, "[redacted]")
     text = re.sub(r"(?i)(authorization\s*[:=]\s*)([^\r\n]+)", r"\1[redacted]", text)
+    text = re.sub(r"(?i)(bearer\s+)([^\s\r\n]+)", r"\1[redacted]", text)
     return text[:600] or type(error).__name__
+
+
+def google_auth_headers(key: str = "", auth_token: str = "", project_id: str = "") -> dict[str, str]:
+    """Build official Gemini API headers for either Google AI Studio API key or Google OAuth 2.0 Bearer token."""
+    if auth_token.strip():
+        headers = {"Authorization": f"Bearer {auth_token.strip()}"}
+        if project_id.strip():
+            headers["x-goog-user-project"] = project_id.strip()
+        return headers
+    return {"x-goog-api-key": key}
 
 
 def checked_json(response: requests.Response, provider: str) -> dict:
     if response.status_code >= 400:
         hint = {
             400: "Check the model, language, and request settings.",
-            401: "The API key was rejected. Paste a valid key.",
-            403: "The key lacks access, billing, or regional permission.",
+            401: "The API key or sign-in token was rejected. Re-authenticate or paste a valid key.",
+            403: "The account or key lacks access, billing, or regional permission.",
             404: "The model is unavailable. Refresh the model list or change the model.",
-            429: "Quota or rate limit reached. Check billing and try again later.",
+            429: "Quota or rate limit reached. Check billing/usage and try again later.",
         }.get(response.status_code, "The service is unavailable; try again later.")
         status = response.status_code
         terminal_key_error = False
@@ -92,9 +146,11 @@ def checked_json(response: requests.Response, provider: str) -> dict:
         raise CoachError(f"{provider} returned an invalid response.") from exc
 
 
-def list_google_models(key: str, transport=None, cancel=None, timeout=(10, 30), max_pages=20) -> list[str]:
-    if not key.strip():
-        raise CoachError("Paste your Google AI Studio API key first.")
+def list_google_models(key: str, transport=None, cancel=None, timeout=(10, 30), max_pages=20,
+                       auth_token: str = "", project_id: str = "") -> list[str]:
+    if not key.strip() and not auth_token.strip():
+        raise CoachError("Paste your Google AI Studio API key or sign in with Google first.")
+    headers = google_auth_headers(key, auth_token, project_id)
     models, page = [], None
     while True:
         if cancel is not None and cancel.is_set():
@@ -105,7 +161,7 @@ def list_google_models(key: str, transport=None, cancel=None, timeout=(10, 30), 
         params = {"pageSize": 1000}
         if page:
             params["pageToken"] = page
-        with (transport.get if transport else requests.get)(f"{GOOGLE_BASE}/models", headers={"x-goog-api-key": key},
+        with (transport.get if transport else requests.get)(f"{GOOGLE_BASE}/models", headers=headers,
                           params=params, timeout=timeout) as response:
             if hasattr(cancel, "bind"):
                 cancel.bind(response)
@@ -120,7 +176,7 @@ def list_google_models(key: str, transport=None, cancel=None, timeout=(10, 30), 
         if not page:
             break
     if not models:
-        raise CoachError("No Gemini text models are available for this key.")
+        raise CoachError("No Gemini text models are available for this key or account.")
     return sorted(set(models), reverse=True)
 
 
@@ -193,8 +249,10 @@ def stream_google(config: ApiConfig, prompt: str, on_text: Callable[[str], None]
                   cancel=None, screenshot: bytes | None = None, timing=None, transport=None,
                   simple=False, strict=False, timeout=(10, 60), system_prompt: str | None = None) -> str:
     model = config.google_model.removeprefix("models/").strip()
-    if not config.google_key or not re.fullmatch(r"gemini-[A-Za-z0-9._-]+", model):
-        raise CoachError("Paste a Google AI Studio key and select a Gemini model.")
+    use_oauth = config.provider == "gemini_oauth"
+    has_cred = bool(config.auth_token.strip()) if use_oauth else bool(config.google_key.strip())
+    if not has_cred or not re.fullmatch(r"gemini-[A-Za-z0-9._-]+", model):
+        raise CoachError("Paste a Google AI Studio key (or sign in with Google) and select a Gemini model.")
     parts = [{"text": part} for part in prompt] if isinstance(prompt, list) else [{"text": prompt}]
     if cancel is not None and cancel.is_set():
         raise CoachError("Answer cancelled.")
@@ -219,10 +277,15 @@ def stream_google(config: ApiConfig, prompt: str, on_text: Callable[[str], None]
     output = ""
     truncated = False
     stopped = False
+    headers = google_auth_headers(
+        config.google_key,
+        config.auth_token if use_oauth else "",
+        config.google_project if use_oauth else "",
+    )
     if timing:
         timing("request_sent")
     with (transport.post if transport else requests.post)(f"{GOOGLE_BASE}/models/{model}:streamGenerateContent",
-                       params={"alt": "sse"}, headers={"x-goog-api-key": config.google_key},
+                       params={"alt": "sse"}, headers=headers,
                        json=payload, stream=True, timeout=timeout) as response:
         if hasattr(cancel, "bind"):
             cancel.bind(response)

@@ -1,6 +1,6 @@
 # ACES Ally 3.0 for Windows (Aces Intelligence)
 
-A native desktop **interview coach & partnership meeting copilot** by **Aces Intelligence**, using your **Google Gemini** key for real-time answer guidance and **Deepgram** key for live speech transcription. Bring your own resume and job description for interviews — or configure your company profile, commercial guardrails, and partner brief for live partnership meetings.
+A native desktop **interview coach & partnership meeting copilot** by **Aces Intelligence**, supporting **Subscription Mode** (**Sign in with ChatGPT Plus / Pro** via official OpenAI PKCE OAuth, or **Google Account Sign-In** via official Google Desktop OAuth 2.0) as well as **Google Gemini API keys** and **OpenAI API keys**, paired with **Deepgram** for live system-audio transcription. Bring your own resume and job description for interviews — or configure your company profile, commercial guardrails, and partner brief for live partnership meetings.
 
 ## Get started
 
@@ -9,15 +9,29 @@ A native desktop **interview coach & partnership meeting copilot** by **Aces Int
 3. For the self-extracting launcher, the first launch unpacks the bundled runtime into `%LOCALAPPDATA%\AcesIntelligence\ACESAlly`. Allow about a minute and approximately 400 MB of free disk space. Later launches reuse it.
 4. No Python installation is required for ACES-Ally.exe. The first launch uses Windows' built-in PowerShell `Expand-Archive`; it downloads nothing. Managed PCs must permit that command.
 5. ACES Ally is unsigned. Windows may show an unknown-publisher prompt. Screen-share privacy and live APIs must be tested on your own Windows PC.
-6. Under **API & audio**, paste a **Google AI Studio / Gemini Developer API** key (use **Show / Hide** to verify). Click **Load available models**, select a Gemini text model (a Flash model is a good starting point for low latency), optionally use **Test Gemini (optional)**. Vertex AI credentials are not supported by this endpoint.
-7. Paste your **Deepgram** key. Select the speech model, language, and the system output used by your meeting. ACES Ally captures system audio only. Microphone devices are never selected in Live mode.
+6. Under **API & audio → AI provider & Subscription Mode**, pick your preferred connection:
+   - **Gemini API Key (Google AI Studio)** *(default)*: paste a Google AI Studio / Gemini Developer API key (use **Show / Hide** to verify), click **Load available models**, and choose a Gemini model.
+   - **ChatGPT Plus / Pro Subscription (Sign in with ChatGPT)**: click **Continue with ChatGPT** to authenticate in your browser via official OpenAI OAuth 2.0 + PKCE (`127.0.0.1`). Uses your eligible ChatGPT plan directly via the OpenAI Responses API (`store: false`) with a **Manage usage ↗** link and silent token refresh.
+   - **Gemini Account Sign-In (Google OAuth 2.0)**: import your Google Cloud Desktop OAuth `client_secret.json` (or enter your OAuth Client ID) and click **Sign in with Google**. Authenticates to the official Gemini API using OAuth Bearer tokens billed/quota'd to your Google AI Studio / Cloud project. *(Note: Google does not provide an official third-party OAuth scope for consumer Google AI Pro web subscriptions; ACES Ally uses official OAuth only and never scrapes browser cookies.)*
+   - **OpenAI API Key**: paste an OpenAI Platform key (`sk-…`) to use the OpenAI Responses API directly.
+7. Paste your **Deepgram** key. Select the speech model, language, your **System audio** output (interviewer / partner), and optionally your **Microphone (You)**. With **Listen to both system audio & microphone at once** enabled, the 4-second audio test listens to **both** inputs simultaneously — speaking into your mic **or** playing speaker audio approves **both** inputs at once!
 8. For **Interviews**: under **Your context**, import a PDF, DOCX, TXT or Markdown resume and paste/import the job description. For **Partnership Meetings**: open **05 Partnership**, customize your company profile (pre-seeded with an editable **Aces Intelligence** template), commercial guardrails, and partner brief, then click **Launch Live Partnership Mode →**.
-9. Open **Live coach**, confirm permission to transcribe/use assistance, then click **Test + start coach**. Play speech through your selected headphones/speakers during the four-second test. After one successful test, listening starts automatically. Use assistance in settings that allow it.
+9. Open **Live coach** (or click **Stealth HUD** for the floating Ghostly-style overlay), confirm permission to transcribe/use assistance, then click **Test + start coach**. Play speech through your speakers/headphones **or** speak into your microphone during the four-second test. After one successful test, listening starts automatically and both inputs are approved. Use assistance in settings that allow it.
 
-Only one successful transcription check is needed per app session for the current Deepgram settings and output device. Stop/start reuses the result. Once the live coach has started, subsequent starts and reconnections do not require another audio test. Temporary connection failures reconnect automatically; invalid credentials or settings need correction. Speech during an outage may be missed. The Google answer test is optional. Manual questions and screenshots work with Google credentials and context without a transcription test.
+Only one successful transcription check is needed per app session for the current Deepgram settings — testing either system audio or microphone approves both inputs together. Stop/start reuses the result. Once the live coach has started, subsequent starts and reconnections do not require another audio test. Temporary connection failures reconnect automatically; invalid credentials or settings need correction. Speech during an outage may be missed. The AI model test is optional. Manual questions, Practice mode, Partnership battlecards, and screenshots work with any connected AI provider and context without a transcription test.
 
 ## New in 3.0 — ACES Ally
 
+- **Simultaneous System + Microphone Capture & 1-Test Dual Approval**:
+  - Listen to **both** System Audio (`Interviewer` / `Partner`) and Microphone (`You`) at the same time during testing and live sessions, with live dual level meters (`Sys` + `Mic`) and speaker-labeled transcripts giving the AI complete two-sided conversation context without falsely auto-triggering on your own voice.
+  - **One Test Approves Both**: During the 4-second check, ACES Ally listens to system audio and microphone concurrently — speech detected on **either** input approves **both** inputs for the session.
+- **Ghostly-Inspired Stealth Overlay HUD, 8-Edge Resizing & Interview Hotkeys**:
+  - **Frameless Frosted-Glass Pill HUD** (`Stealth HUD` / `Overlay` / `Compact bar`): Drag anywhere on the pill bar to move; hover and drag **any of the 8 edges or corners** to resize smoothly down to compact corner sizes (`460×220` Overlay / `380×56` Compact bar), or pick 1-click **Small / Medium / Large** size presets and **Top-Center / Top-Right / Top-Left / Bottom-Right** screen snap positions.
+  - **Instant Stealth Controls**: Press **`Ctrl+B`** (or click **Hide**) to instantly drop opacity to `0%` and restore without losing Windows `WDA_EXCLUDEFROMCAPTURE` display affinity (with automatic `WDA_MONITOR` fallback on older Windows builds). Includes **inline HUD opacity slider**, **Hide from Windows taskbar & Alt-Tab**, **Ghost click-through mode (`Ctrl+Alt+M`)**, **`Ctrl+H` stealth zero-opacity screenshot**, **`Ctrl+Alt+Arrows`** smooth window nudging, 1-click **Interview / Partner** mode pill, and optional **Windows global hotkeys** so shortcuts work even while your meeting or browser window has focus.
+- **Subscription Mode (ChatGPT Plus/Pro & Google OAuth 2.0)**:
+  - **Sign in with ChatGPT (OpenAI SIWC)**: Official OAuth 2.0 + PKCE loopback flow on `127.0.0.1` using open-source dynamic client registration (`dynamic_agent_client` + persistent `ext_agent_host_id`, plus an optional custom commercial Client ID field). Streams answers through `POST https://api.openai.com/v1/responses` (`store: false`), supports screenshots, Practice mode, and Partnership Mode, silently refreshes rotating tokens, shows a **Using ChatGPT plan** status badge, and includes a **Manage usage ↗** button.
+  - **Google Account Sign-In (Desktop OAuth 2.0)** & **OpenAI API Key**: Import a Google Desktop OAuth `client_secret.json` to authenticate to Gemini via official OAuth Bearer tokens (+ optional Quota Project ID), or use an OpenAI API key directly.
+  - **Encrypted Storage**: OAuth sessions stay in memory by default and are encrypted with Windows DPAPI only when **Remember API keys & signed-in accounts** is checked. Tokens and keys are redacted from all error messages and never written in plaintext to `settings.json`.
 - **ACES Ally Rebrand & Aces Intelligence Animated Logo**: Native vector `AcesLogoWidget` (ported directly from the official `aces-logo.js` geometry) drives the **startup splash screen** (vector stroke draw, fill-in, bouncing "i" dot, diagonal "ACES INTELLIGENCE" wordmark), **live loading indicators** (lettering wave + pulsing cobalt glow across Sidebar, Setup, Live Coach, Practice, Partnership, and Overlay), and updated multi-resolution Windows `.ico` / `.svg` icons. Respects reduced motion and High Contrast mode.
 - **Partnership Meeting Hub (`05 Partnership`) & Live Partnership Mode**:
   - **Company & Partner Dossier**: Pre-loaded with an editable **Aces Intelligence** company template, commercial & legal guardrails (red lines), partner profile, partnership model selector (Strategic Alliance, Technology/API Integration, Channel/Reseller, Co-Marketing, Enterprise Pilot/POC, Joint Venture, etc.), meeting goal, document import (PDF/DOCX/TXT/MD), and Save/Load Partnership Profile (`.json`, no API keys).
@@ -87,7 +101,7 @@ To uninstall, close ALLY, delete ALLY.exe and `%LOCALAPPDATA%\AcesIntelligence\A
 | HTTP 401 / 403 | Check the API key, service access, region, and billing. Google AI Studio keys and Vertex AI credentials are different. |
 | HTTP 404 / model error | Reload the Google model list; verify Deepgram model/language support. Models can be retired. |
 | HTTP 429 | Check account quota/rate limits and billing. Wait before retrying; use manual coaching to reduce requests. |
-| Network / WebSocket error | Check firewall, VPN, proxy and TLS inspection. Allow HTTPS to `generativelanguage.googleapis.com` and WSS to `api.deepgram.com`. The live coach automatically reconnects after temporary disconnections. |
+| Network / WebSocket error | Check firewall, VPN, proxy and TLS inspection. Allow HTTPS to `generativelanguage.googleapis.com`, `api.openai.com`, `auth.openai.com`, `accounts.google.com`, `oauth2.googleapis.com`, and WSS to `api.deepgram.com`. The live coach automatically reconnects after temporary disconnections. |
 | Audio overflow | Close heavy applications if interruptions repeat. The coach reconnects after overflow; speech during interruptions may be lost. |
 | The app appears in a screen share | Capture exclusion is not supported by that capture path. Verify the toggle/status and use window sharing or a separate device. |
 | Scanned resume imports blank | Paste the resume text or apply OCR first. |
@@ -100,17 +114,20 @@ python -m pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
-Tests mock paid APIs and audio hardware and exercise request formatting, streaming parsing, model pagination, test invalidation, utterance assembly, audio lifecycle, window protection plumbing, context imports, and UI state. The UI was checked in a Linux offscreen Qt environment and the Windows launcher was cross-compiled and its PE structure/bundled contents checked. This environment cannot run Windows executables. Native launch, the Windows audio driver, capture behavior, DPAPI and paid-provider tests require verification on your Windows PC. No live provider success is claimed until you run the in-app tests.
+Tests mock paid APIs and audio hardware and exercise request formatting, OAuth PKCE / loopback callbacks, streaming parsing, model pagination, test invalidation, utterance assembly, audio lifecycle, window protection plumbing, context imports, Partnership Mode, and UI state. The UI was checked in a Linux offscreen Qt environment and the Windows launcher was cross-compiled and its PE structure/bundled contents checked. This environment cannot run Windows executables. Native launch, the Windows audio driver, capture behavior, DPAPI and paid-provider tests require verification on your Windows PC. No live provider success is claimed until you run the in-app tests.
 
 ## Provider and platform references
 
+- OpenAI Sign in with ChatGPT (Open-Source / Desktop): https://developers.openai.com/siwc/token-sharing-open-source/sign-in
+- OpenAI Responses API: https://developers.openai.com/api/reference/resources/responses
+- Gemini API OAuth: https://ai.google.dev/gemini-api/docs/oauth
 - Gemini model discovery: https://ai.google.dev/api/models
 - Gemini generation and streaming: https://ai.google.dev/api/generate-content
 - Deepgram streaming: https://developers.deepgram.com/reference/speech-to-text/listen-streaming
 - Windows capture affinity: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity
 - Windows WASAPI audio library: https://github.com/s0d3s/PyAudioWPatch
 
-Version 2.1.0. Source is included for review and modification. Dependencies retain their respective licenses.
+Version 3.0.0. Source is included for review and modification. Dependencies retain their respective licenses.
 
 
 ## Response timing and local measurements

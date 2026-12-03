@@ -7,8 +7,8 @@ import sys
 import threading
 import time
 
-from PySide6.QtCore import QBuffer, QIODevice, QEvent, QObject, QTimer, Qt, Signal, QPropertyAnimation, QEasingCurve
-from PySide6.QtGui import QFont, QIcon, QKeySequence, QShortcut, QAction, QActionGroup, QGuiApplication
+from PySide6.QtCore import QBuffer, QIODevice, QEvent, QObject, QTimer, Qt, QUrl, Signal, QPropertyAnimation, QEasingCurve
+from PySide6.QtGui import QDesktopServices, QFont, QIcon, QKeySequence, QShortcut, QAction, QActionGroup, QGuiApplication
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame,
     QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
@@ -21,6 +21,15 @@ from .themes import stylesheet, apply_theme, document_style, SPACE, TYPE
 from .reading import AnswerWorkspace, TurnTranscript
 from .status import StatusStrip
 from .logo import AcesLogoWidget, AcesLoadingBadge, AcesSplashScreen
+from .auth import (
+    AuthSession,
+    CHATGPT_USAGE_URL,
+    ChatGPTAuthClient,
+    GoogleOAuthClient,
+    new_host_id,
+    parse_google_client_secret,
+)
+from .openai_provider import list_openai_models, preferred_openai_model, stream_openai
 from .partnership import (
     PARTNERSHIP_STYLES,
     PARTNERSHIP_SYSTEM_PROMPT,
@@ -34,9 +43,10 @@ from .turns import TurnGate, SPEEDS, adaptive_wait, is_question
 from .transport import Cancellation, GeminiTransport
 from .recovery import stream_with_fallback
 from .latency import LatencyLog
-from .audio import LiveSession, ContinuousSession, list_devices
+from .audio import LiveSession, DualAudioSession, ContinuousSession, list_devices, list_all_devices
+from .hotkeys import GlobalHotkeyManager
 from .core import ApiConfig, CoachError, MAX_CONTEXT, Preflight, PromptContext, preferred_flash, build_prompt, list_google_models, read_context, safe_error, stream_google
-from .windows import decrypt_keys, encrypt_keys, set_capture_protection
+from .windows import decrypt_keys, encrypt_keys, set_capture_protection, set_click_through, set_taskbar_hidden
 
 
 STYLE = stylesheet("Dark")
@@ -165,10 +175,20 @@ class MainWindow(QMainWindow):
         self.stopping = False
         self.test_session: LiveSession | None = None
         self.answer_cancel = Cancellation()
+        self.oauth_cancel = Cancellation()
+        self.oauth_lock = threading.Lock()
+        self.host_id = new_host_id()
+        self.chatgpt_session: AuthSession | None = None
+        self.google_oauth_session: AuthSession | None = None
         self.answer_epoch = 0
         self.closed = False
         self.shell_mode = "Standard"
         self.shell_geometries = {}
+        self.stealth_hidden = False
+        self._pre_stealth_opacity = 100
+        self.click_through = False
+        self.mic_level_value = 0
+        self.global_hotkeys = GlobalHotkeyManager(app)
         self.shortcut_map = dict(DEFAULT_SHORTCUTS)
         self.selected_turn = None
         self.mini = False
@@ -260,7 +280,7 @@ class MainWindow(QMainWindow):
         side.addStretch()
         self.readiness = label("Setup required", "badge")
         side.addWidget(self.readiness)
-        side.addWidget(label("Aces Intelligence\nDirect to your API providers", "muted"))
+        side.addWidget(label("Aces Intelligence\nDirect to your AI providers", "muted"))
         root.addWidget(sidebar)
         right = QVBoxLayout()
         right.setContentsMargins(SPACE["lg"], SPACE["md"], SPACE["lg"], SPACE["md"])
@@ -286,7 +306,7 @@ class MainWindow(QMainWindow):
         header.addWidget(self.opacity)
         right.addLayout(header)
         right.addWidget(self.stack, 1)
-        self.footer = label("Add your keys and context. One system-audio test starts ACES Ally.", "muted")
+        self.footer = label("Connect an AI provider (API key or ChatGPT / Google account) and your context.", "muted")
         right.addWidget(self.footer)
         self.main_right = right
         self.header_layout = header
@@ -295,8 +315,14 @@ class MainWindow(QMainWindow):
         self.make_setup()
         self.make_context()
         self.make_coach()
-        self.practice = PracticePage(self.config, lambda: (self.resume.toPlainText(), self.job.toPlainText()),
-                                     self.transport, lambda: not (self.session or self.test_session or self.busy), self)
+        self.practice = PracticePage(
+            self.config,
+            lambda: (self.resume.toPlainText(), self.job.toPlainText()),
+            self.transport,
+            lambda: not (self.session or self.test_session or self.busy),
+            self,
+            refresh_config=self.ensure_fresh_config,
+        )
         self.practice.changed.connect(self.update_ready)
         practice_scroll = QScrollArea()
         practice_scroll.setWidgetResizable(True)
@@ -352,31 +378,131 @@ class MainWindow(QMainWindow):
         return wrap
 
     def make_setup(self):
-        page = self.page("Connect once. Coach faster.", "One system-audio check, then you are ready for interviews and partnership meetings. The answer test is optional.")
+        page = self.page("Connect once. Coach faster.", "Plug in your ChatGPT Plus / Pro subscription, Google account (OAuth 2.0), or API key. One system-audio check starts ACES Ally.")
         self.setup_loading = AcesLoadingBadge("Connecting…")
         page.addWidget(self.setup_loading, alignment=Qt.AlignmentFlag.AlignLeft)
-        google, layout = card("Google Gemini", "Use a Google AI Studio / Gemini Developer API key. Vertex AI credentials use a different API.")
+        google, layout = card(
+            "AI provider & Subscription Mode",
+            "Choose an API key or sign in with your ChatGPT Plus / Pro subscription or Google account using official OAuth 2.0 + PKCE.",
+        )
+        self.provider_mode = QComboBox()
+        self.provider_mode.addItem("Gemini API Key (Google AI Studio)", "gemini_api")
+        self.provider_mode.addItem("ChatGPT Plus / Pro Subscription (Sign in with ChatGPT)", "chatgpt_subscription")
+        self.provider_mode.addItem("Gemini Account Sign-In (Google OAuth 2.0)", "gemini_oauth")
+        self.provider_mode.addItem("OpenAI API Key", "openai_api")
+        mode_form = QFormLayout()
+        mode_form.addRow("Sign-in mode", self.provider_mode)
+        layout.addLayout(mode_form)
+
+        self.provider_stack = QStackedWidget()
+
+        # Page 0: Gemini API Key (default)
+        p_gemini_api = QWidget()
+        p_gemini_api_l = QFormLayout(p_gemini_api)
+        p_gemini_api_l.setContentsMargins(0, 4, 0, 4)
         self.google_key = QLineEdit()
-        self.google_key.setPlaceholderText("Paste Google API key")
+        self.google_key.setPlaceholderText("Paste Google AI Studio / Gemini API key")
         self.google_key.setEchoMode(QLineEdit.EchoMode.Password)
+        p_gemini_api_l.addRow("API key", self._key_row(self.google_key))
+        self.provider_stack.addWidget(p_gemini_api)
+
+        # Page 1: ChatGPT Plus / Pro Subscription (Official OpenAI SIWC)
+        p_chatgpt = QWidget()
+        p_chatgpt_l = QVBoxLayout(p_chatgpt)
+        p_chatgpt_l.setContentsMargins(0, 4, 0, 4)
+        p_chatgpt_l.setSpacing(8)
+        cg_row = QHBoxLayout()
+        self.chatgpt_signin_btn = button("Continue with ChatGPT", self.sign_in_chatgpt, True)
+        self.chatgpt_signout_btn = button("Sign out", self.sign_out_chatgpt)
+        self.chatgpt_usage_btn = button("Manage usage ↗", lambda: QDesktopServices.openUrl(QUrl(CHATGPT_USAGE_URL)))
+        self.chatgpt_usage_btn.setToolTip("Open your ChatGPT subscription usage dashboard in your browser")
+        cg_row.addWidget(self.chatgpt_signin_btn)
+        cg_row.addWidget(self.chatgpt_signout_btn)
+        cg_row.addWidget(self.chatgpt_usage_btn)
+        cg_row.addStretch()
+        p_chatgpt_l.addLayout(cg_row)
+        self.chatgpt_status = label("Not connected · Click Continue with ChatGPT to sign in with your Plus or Pro plan.", "muted")
+        p_chatgpt_l.addWidget(self.chatgpt_status)
+        cg_form = QFormLayout()
+        self.chatgpt_custom_client_id = QLineEdit()
+        self.chatgpt_custom_client_id.setPlaceholderText("Optional commercial Client ID (leave blank for open-source dynamic registration)")
+        cg_form.addRow("Client ID (opt.)", self.chatgpt_custom_client_id)
+        p_chatgpt_l.addLayout(cg_form)
+        p_chatgpt_l.addWidget(label(
+            "Uses official OpenAI Sign in with ChatGPT (PKCE OAuth via 127.0.0.1). ACES Ally never scrapes browser cookies or passwords.",
+            "muted",
+        ))
+        self.provider_stack.addWidget(p_chatgpt)
+
+        # Page 2: Google Account Sign-In (Official Desktop OAuth 2.0)
+        p_google_oauth = QWidget()
+        p_google_oauth_l = QVBoxLayout(p_google_oauth)
+        p_google_oauth_l.setContentsMargins(0, 4, 0, 4)
+        p_google_oauth_l.setSpacing(8)
+        go_row = QHBoxLayout()
+        self.google_import_secret_btn = button("Import client_secret.json…", self.import_google_client_secret)
+        self.google_signin_btn = button("Sign in with Google", self.sign_in_google, True)
+        self.google_signout_btn = button("Sign out", self.sign_out_google)
+        go_row.addWidget(self.google_import_secret_btn)
+        go_row.addWidget(self.google_signin_btn)
+        go_row.addWidget(self.google_signout_btn)
+        go_row.addStretch()
+        p_google_oauth_l.addLayout(go_row)
+        go_form = QFormLayout()
+        self.google_oauth_client_id = QLineEdit()
+        self.google_oauth_client_id.setPlaceholderText("Google Cloud Desktop OAuth Client ID")
+        self.google_oauth_client_secret = QLineEdit()
+        self.google_oauth_client_secret.setPlaceholderText("Optional client secret from client_secret.json")
+        self.google_oauth_client_secret.setEchoMode(QLineEdit.EchoMode.Password)
+        self.google_oauth_project_id = QLineEdit()
+        self.google_oauth_project_id.setPlaceholderText("Optional Quota Project ID (auto-filled from JSON)")
+        go_form.addRow("OAuth Client ID", self.google_oauth_client_id)
+        go_form.addRow("Client secret", self._key_row(self.google_oauth_client_secret))
+        go_form.addRow("Quota project", self.google_oauth_project_id)
+        p_google_oauth_l.addLayout(go_form)
+        self.google_oauth_status = label("Not connected · Import your Google Desktop OAuth JSON (or enter Client ID), then sign in.", "muted")
+        p_google_oauth_l.addWidget(self.google_oauth_status)
+        p_google_oauth_l.addWidget(label(
+            "Uses official Google Desktop OAuth 2.0 for Gemini API (quota/billing via your Google AI Studio or Cloud project). "
+            "Google does not provide a third-party OAuth scope for consumer Google AI Pro web subscriptions.",
+            "muted",
+        ))
+        self.provider_stack.addWidget(p_google_oauth)
+
+        # Page 3: OpenAI API Key
+        p_openai_api = QWidget()
+        p_openai_api_l = QFormLayout(p_openai_api)
+        p_openai_api_l.setContentsMargins(0, 4, 0, 4)
+        self.openai_key = QLineEdit()
+        self.openai_key.setPlaceholderText("Paste OpenAI API key (sk-…)")
+        self.openai_key.setEchoMode(QLineEdit.EchoMode.Password)
+        p_openai_api_l.addRow("OpenAI API key", self._key_row(self.openai_key))
+        self.provider_stack.addWidget(p_openai_api)
+
+        layout.addWidget(self.provider_stack)
+        self._sync_provider_stack_height()
+
         self.google_model = QComboBox()
         self.google_model.setEditable(True)
         self.google_model.setPlaceholderText("Load models, then select a text model")
         self.google_model.setCurrentText("gemini-2.5-flash-lite")
-        form = QFormLayout()
-        form.addRow("API key", self._key_row(self.google_key))
-        form.addRow("Answer model", self.google_model)
-        layout.addLayout(form)
+        model_form = QFormLayout()
+        model_form.addRow("Answer model", self.google_model)
+        layout.addLayout(model_form)
         row = QHBoxLayout()
         self.models_btn = button("Load available models", self.load_models)
-        self.google_test_btn = button("Test Gemini (optional)", self.test_google, True)
+        self.google_test_btn = button("Test AI model (optional)", self.test_google, True)
         row.addWidget(self.models_btn)
         row.addWidget(self.google_test_btn)
         layout.addLayout(row)
         self.google_status = label("Not tested", "muted")
         layout.addWidget(self.google_status)
         page.addWidget(google)
-        audio, layout = card("Deepgram + Windows audio", "ACES Ally always listens to system audio. Select the headphones or speakers used by your meeting; microphones are never captured.")
+
+        audio, layout = card(
+            "Deepgram + Windows audio (System + Microphone)",
+            "Listen to system audio (interviewer/partner) and optionally your microphone simultaneously. Testing either input once approves both.",
+        )
         self.deepgram_key = QLineEdit()
         self.deepgram_key.setPlaceholderText("Paste Deepgram API key")
         self.deepgram_key.setEchoMode(QLineEdit.EchoMode.Password)
@@ -388,46 +514,75 @@ class MainWindow(QMainWindow):
         self.devices = QComboBox()
         self.devices.setMinimumContentsLength(20)
         self.devices.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.mic_devices = QComboBox()
+        self.mic_devices.setMinimumContentsLength(20)
+        self.mic_devices.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.mic_devices.addItem("None (system audio only)", None)
+        self.dual_audio = QCheckBox("Listen to both system audio && microphone at once (1 test approves both)")
+        self.dual_audio.setChecked(True)
         form = QFormLayout()
         form.addRow("API key", self._key_row(self.deepgram_key))
         form.addRow("Speech model", self.deepgram_model)
         form.addRow("Spoken language", self.audio_language)
-        form.addRow("Capture source", self.devices)
+        form.addRow("System audio", self.devices)
+        form.addRow("Microphone (You)", self.mic_devices)
         layout.addLayout(form)
+        layout.addWidget(self.dual_audio)
         row = QHBoxLayout()
         self.refresh_btn = button("Refresh audio devices", self.refresh_devices)
-        self.audio_test_btn = button("Test system audio once · 4 seconds", lambda: self.test_audio(), True)
+        self.audio_test_btn = button("Test audio (system + mic) · 4 seconds", lambda: self.test_audio(), True)
         row.addWidget(self.refresh_btn)
         row.addWidget(self.audio_test_btn)
         layout.addLayout(row)
+        meters = QHBoxLayout()
+        meters.addWidget(label("System", "muted"))
         self.test_meter = QProgressBar()
         self.test_meter.setTextVisible(False)
         self.test_meter.setRange(0, 100)
-        layout.addWidget(self.test_meter)
-        self.audio_status = label("Not tested · play spoken audio through your selected headphones or speakers.", "muted")
+        meters.addWidget(self.test_meter, 1)
+        meters.addWidget(label("Mic", "muted"))
+        self.mic_test_meter = QProgressBar()
+        self.mic_test_meter.setTextVisible(False)
+        self.mic_test_meter.setRange(0, 100)
+        meters.addWidget(self.mic_test_meter, 1)
+        layout.addLayout(meters)
+        self.audio_status = label("Not tested · play audio through speakers/headphones OR speak into your mic during the 4-second check to approve both.", "muted")
         layout.addWidget(self.audio_status)
         page.addWidget(audio)
-        prefs, layout = card("Privacy & display")
-        self.remember = QCheckBox("Remember API keys on this Windows account (encrypted with DPAPI)")
+        prefs, layout = card("Privacy, stealth & display")
+        self.remember = QCheckBox("Remember API keys && signed-in accounts on this Windows account (encrypted with DPAPI)")
         self.protection = QCheckBox("Exclude this app from supported screen captures")
         self.protection.setChecked(True)
         self.capture_label = label("Capture protection not yet checked", "muted")
+        self.hide_taskbar = QCheckBox("Hide stealth overlay from Windows taskbar && Alt-Tab")
+        self.hide_taskbar.setChecked(True)
+        self.global_hotkeys_enabled = QCheckBox("Enable global interview hotkeys on Windows (Ctrl+B hide, Ctrl+H screenshot, Ctrl+Alt+Arrows move)")
+        self.global_hotkeys_enabled.setChecked(True)
         self.on_top = QCheckBox("Keep ACES Ally above other windows")
         layout.addWidget(self.remember)
         layout.addWidget(self.protection)
         layout.addWidget(self.capture_label)
+        layout.addWidget(self.hide_taskbar)
+        layout.addWidget(self.global_hotkeys_enabled)
         layout.addWidget(label("Capture exclusion is best effort. Check the actual screen-share preview before relying on it; some capture tools may still show the app.", "muted"))
         self.display_top = self.on_top
         layout.addWidget(self.on_top)
         layout.addWidget(button("Save API settings", self.save_settings))
         self.privacy_card = prefs
         page.addStretch()
-        for field in (self.google_key, self.google_model.lineEdit()):
+        self.provider_mode.currentIndexChanged.connect(self.provider_changed)
+        for field in (self.google_key, self.openai_key, self.google_model.lineEdit(), self.google_oauth_project_id):
             field.textChanged.connect(self.google_changed)
+        for field in (self.google_oauth_client_id, self.google_oauth_client_secret, self.chatgpt_custom_client_id):
+            field.textChanged.connect(self.update_ready)
         for field in (self.deepgram_key, self.deepgram_model, self.audio_language.lineEdit()):
             field.textChanged.connect(self.audio_changed)
         self.devices.currentIndexChanged.connect(self.audio_changed)
+        self.mic_devices.currentIndexChanged.connect(self.update_ready)
+        self.dual_audio.toggled.connect(self.update_ready)
         self.protection.toggled.connect(self.toggle_protection)
+        self.hide_taskbar.toggled.connect(self.apply_taskbar_stealth)
+        self.global_hotkeys_enabled.toggled.connect(self.sync_global_hotkeys)
         self.on_top.toggled.connect(self.toggle_top)
         self.remember.toggled.connect(self.remember_changed)
 
@@ -491,8 +646,11 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.stop_btn)
         self.live_status.setWordWrap(True)
         self.screenshot_btn = button("Screenshot → answer", self.capture_screen, True)
-        self.screenshot_btn.setToolTip("Capture the monitor containing ACES Ally, hide it briefly, and send the image with your active context to Google. No screenshot is saved.")
+        self.screenshot_btn.setToolTip("Capture the monitor containing ACES Ally, hide it briefly, and send the image with your active context to your AI provider. No screenshot is saved.")
         controls.addWidget(self.screenshot_btn)
+        self.stealth_hud_btn = button("Stealth HUD", lambda: self.set_shell("Overlay"))
+        self.stealth_hud_btn.setToolTip("Launch the floating Ghostly-style Stealth Overlay HUD (drag any edge to resize, Ctrl+B to hide/show)")
+        controls.addWidget(self.stealth_hud_btn)
         page.addLayout(controls)
         self.responsive_rows.append(controls)
         self.consent = QCheckBox("I have permission to transcribe this conversation and use live meeting/interview assistance.")
@@ -693,8 +851,8 @@ class MainWindow(QMainWindow):
             self.settings_sections.append((panel, (title + ' ' + keywords).casefold()))
             page.addWidget(panel)
             return layout
-        layout = section("API & audio", "google gemini deepgram key model language speaker microphone connection test")
-        layout.addWidget(label("Keys, answer model, system output, language and connection tests."))
+        layout = section("API & audio", "google gemini chatgpt openai subscription oauth sign in deepgram key model language speaker microphone connection test")
+        layout.addWidget(label("Subscription Mode (ChatGPT / Google OAuth), API keys, answer model, system output, language and connection tests."))
         layout.addWidget(button("Open API && audio →", lambda: self.go(0)))
         layout = section("Your context", "resume candidate notes job description import pdf docx profile")
         layout.addWidget(label("Import or edit the resume and role used for Interview Coach."))
@@ -771,6 +929,7 @@ class MainWindow(QMainWindow):
             lambda: (self.transcript, self.session_notes, self.answers),
             self.transport,
             self,
+            refresh_config=self.ensure_fresh_config,
         )
         self.partnership.changed.connect(self.update_ready)
         self.partnership.launchLiveRequested.connect(self.launch_live_partnership)
@@ -936,24 +1095,91 @@ class MainWindow(QMainWindow):
         if mode == 'Standard':
             self.setCentralWidget(self.standard_shell); self.standard_shell.show()
             self.setMinimumSize(self.standard_minimum); self.menuBar().show(); self.statusBar().show()
+            if self.click_through:
+                self.set_click_through_mode(False)
         else:
             self.overlay = OverlayView(self, mode == 'Compact bar')
             self.overlay_viewport = self.overlay.browser.viewport()
             self.overlay_viewport.installEventFilter(self)
             self.setCentralWidget(self.overlay)
             self.menuBar().hide(); self.statusBar().hide()
-            self.setMinimumSize(600 if mode == 'Compact bar' else 760, 56 if mode == 'Compact bar' else 320)
-        default = [self.x(), self.y(), 900, 700 if mode == 'Overlay' else 56]
-        x,y,width,height = self.shell_geometries.get(mode, default)
+            self.setMinimumSize(380 if mode == 'Compact bar' else 460, 56 if mode == 'Compact bar' else 220)
+        default = [self.x(), self.y(), 820, 560 if mode == 'Overlay' else 56]
+        x, y, width, height = self.shell_geometries.get(mode, default)
         screen = self.screen().availableGeometry()
-        width=max(self.minimumWidth(), min(width, screen.width()))
-        height=max(self.minimumHeight(), min(height, screen.height()))
-        x=max(screen.left(),min(x,screen.right()-width+1)); y=max(screen.top(),min(y,screen.bottom()-height+1))
-        self.setGeometry(x,y,width,height)
-        if visible: self.show()
+        width = max(self.minimumWidth(), min(width, screen.width()))
+        height = max(self.minimumHeight(), min(height, screen.height()))
+        x = max(screen.left(), min(x, screen.right() - width + 1)); y = max(screen.top(), min(y, screen.bottom() - height + 1))
+        self.setGeometry(x, y, width, height)
+        if visible:
+            self.show()
         self.setUpdatesEnabled(True)
         self.change_opacity(self.opacity.value())
-        if hasattr(self, 'capture_filter'): self.capture_filter.apply_all()
+        self.apply_taskbar_stealth()
+        if hasattr(self, 'capture_filter'):
+            self.capture_filter.apply_all()
+
+    def apply_taskbar_stealth(self, *_):
+        if not hasattr(self, 'hide_taskbar'):
+            return
+        should_hide = self.shell_mode != 'Standard' and self.hide_taskbar.isChecked()
+        try:
+            set_taskbar_hidden(int(self.winId()), should_hide)
+        except Exception:
+            pass
+
+    def toggle_stealth_visibility(self):
+        """Instant Ghostly-style zero-opacity hide/show (Ctrl+B) preserving capture exclusion."""
+        if not self.stealth_hidden:
+            self._pre_stealth_opacity = max(25, self.opacity.value())
+            self.stealth_hidden = True
+            self.setWindowOpacity(0.0)
+        else:
+            self.stealth_hidden = False
+            if self.click_through:
+                self.set_click_through_mode(False)
+            self.setWindowOpacity(self._pre_stealth_opacity / 100.0)
+            self.show()
+            self.raise_()
+            self.activateWindow()
+            if hasattr(self, 'capture_filter'):
+                self.capture_filter.apply_all()
+
+    def set_click_through_mode(self, enabled: bool):
+        self.click_through = bool(enabled)
+        try:
+            ok, msg = set_click_through(int(self.winId()), self.click_through)
+            if ok:
+                self.footer.setText(msg)
+        except Exception:
+            pass
+        if hasattr(self, 'overlay') and self.shell_mode != 'Standard':
+            self.overlay.sync()
+
+    def nudge_window(self, dx: int, dy: int):
+        screen = self.screen().availableGeometry()
+        nx = max(screen.left(), min(self.x() + dx, screen.right() - self.width() + 1))
+        ny = max(screen.top(), min(self.y() + dy, screen.bottom() - self.height() + 1))
+        self.move(nx, ny)
+
+    def sync_global_hotkeys(self, *_):
+        if not hasattr(self, 'global_hotkeys'):
+            return
+        if hasattr(self, 'global_hotkeys_enabled') and not self.global_hotkeys_enabled.isChecked():
+            self.global_hotkeys.unregister_all()
+            return
+        step = 28
+        bindings = {
+            self.shortcut_map.get('Hide / Show', 'Ctrl+B'): self.toggle_stealth_visibility,
+            self.shortcut_map.get('Ghost Click-Through', 'Ctrl+Alt+M'): lambda: self.set_click_through_mode(not self.click_through),
+            'Ctrl+H': self.capture_screen,
+            self.shortcut_map.get('Screenshot', 'Ctrl+Shift+S'): self.capture_screen,
+            'Ctrl+Alt+Up': lambda: self.nudge_window(0, -step),
+            'Ctrl+Alt+Down': lambda: self.nudge_window(0, step),
+            'Ctrl+Alt+Left': lambda: self.nudge_window(-step, 0),
+            'Ctrl+Alt+Right': lambda: self.nudge_window(step, 0),
+        }
+        self.global_hotkeys.register({k: v for k, v in bindings.items() if k})
 
     def sync_overlay(self):
         if not self.closed and self.shell_mode != 'Standard':
@@ -980,16 +1206,38 @@ class MainWindow(QMainWindow):
         for shortcut in self.shortcuts:
             shortcut.setEnabled(False); shortcut.deleteLater()
         self.shortcuts = []
-        callbacks = {'Answer': self.ask, 'Question': self.focus_question,
-            'Screenshot': self.capture_screen, 'Chat': self.open_overlay_chat,
-            'Previous': lambda: self.answer_workspace.select(self.answer_workspace.selected-1),
-            'Next': lambda: self.answer_workspace.select(self.answer_workspace.selected+1),
-            'Clear answer': lambda: self.overlay_clear('answer'), 'Clear transcript': lambda: self.overlay_clear('transcript')}
+        callbacks = {
+            'Answer': self.ask,
+            'Question': self.focus_question,
+            'Screenshot': self.capture_screen,
+            'Chat': self.open_overlay_chat,
+            'Hide / Show': self.toggle_stealth_visibility,
+            'Ghost Click-Through': lambda: self.set_click_through_mode(not self.click_through),
+            'Previous': lambda: self.answer_workspace.select(self.answer_workspace.selected - 1),
+            'Next': lambda: self.answer_workspace.select(self.answer_workspace.selected + 1),
+            'Clear answer': lambda: self.overlay_clear('answer'),
+            'Clear transcript': lambda: self.overlay_clear('transcript'),
+        }
         for name, sequence in self.shortcut_map.items():
-            if sequence:
+            if sequence and name in callbacks:
                 shortcut = QShortcut(QKeySequence(sequence), self)
                 shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
                 shortcut.activated.connect(callbacks[name]); self.shortcuts.append(shortcut)
+        # Also bind Ghostly-style Ctrl+H screenshot & Ctrl+Alt+Arrow window nudging as local window shortcuts
+        step = 28
+        for seq, cb in (
+            ('Ctrl+H', self.capture_screen),
+            ('Ctrl+Alt+Up', lambda: self.nudge_window(0, -step)),
+            ('Ctrl+Alt+Down', lambda: self.nudge_window(0, step)),
+            ('Ctrl+Alt+Left', lambda: self.nudge_window(-step, 0)),
+            ('Ctrl+Alt+Right', lambda: self.nudge_window(step, 0)),
+        ):
+            if seq not in self.shortcut_map.values():
+                sc = QShortcut(QKeySequence(seq), self)
+                sc.setContext(Qt.ShortcutContext.WindowShortcut)
+                sc.activated.connect(cb)
+                self.shortcuts.append(sc)
+        self.sync_global_hotkeys()
 
     def focus_question(self):
         self.set_shell('Standard'); self.go(2); self.question.setFocus()
@@ -1002,10 +1250,255 @@ class MainWindow(QMainWindow):
         if self.shell_mode == 'Standard': self.set_shell('Overlay')
         self.overlay.clear(kind)
 
+    def current_provider(self) -> str:
+        if not hasattr(self, "provider_mode"):
+            return "gemini_api"
+        return str(self.provider_mode.currentData() or "gemini_api")
+
+    def provider_label(self, provider: str | None = None) -> str:
+        mode = provider or self.current_provider()
+        return {
+            "chatgpt_subscription": "ChatGPT",
+            "openai_api": "OpenAI",
+            "gemini_oauth": "Gemini (OAuth)",
+            "gemini_api": "Gemini",
+        }.get(mode, "Gemini")
+
+    def set_provider_mode(self, mode: str):
+        if not hasattr(self, "provider_mode"):
+            return
+        for idx in range(self.provider_mode.count()):
+            if self.provider_mode.itemData(idx) == mode:
+                self.provider_mode.setCurrentIndex(idx)
+                return
+
+    def _sync_provider_stack_height(self):
+        if not hasattr(self, "provider_stack"):
+            return
+        current = self.provider_stack.currentIndex()
+        for idx in range(self.provider_stack.count()):
+            w = self.provider_stack.widget(idx)
+            if w is not None:
+                policy = QSizePolicy.Policy.Preferred if idx == current else QSizePolicy.Policy.Ignored
+                w.setSizePolicy(QSizePolicy.Policy.Expanding, policy)
+        self.provider_stack.adjustSize()
+
+    def provider_changed(self, *_):
+        if not hasattr(self, "provider_stack"):
+            return
+        self.provider_stack.setCurrentIndex(self.provider_mode.currentIndex())
+        self._sync_provider_stack_height()
+        mode = self.current_provider()
+        if hasattr(self, "google_model"):
+            current_model = self.google_model.currentText().strip()
+            if mode in ("chatgpt_subscription", "openai_api"):
+                if not current_model or current_model.startswith(("gemini-", "models/gemini-")):
+                    self.google_model.blockSignals(True)
+                    self.google_model.setCurrentText("gpt-4.1-mini")
+                    self.google_model.blockSignals(False)
+            else:
+                if not current_model or not current_model.startswith(("gemini-", "models/gemini-")):
+                    self.google_model.blockSignals(True)
+                    self.google_model.setCurrentText("gemini-2.5-flash-lite")
+                    self.google_model.blockSignals(False)
+        self.preflight.google = None
+        if hasattr(self, "google_status"):
+            self.google_status.setText("Not tested · run a new answer test after changes.")
+        if hasattr(self, "status_strip"):
+            self.status_strip.gemini.setText(f"{self.provider_label(mode)}: idle")
+        self._update_auth_badges()
+        self.update_ready()
+
+    def _update_auth_badges(self):
+        oauth_busy = "oauth" in self.busy
+        if hasattr(self, "chatgpt_status"):
+            if self.chatgpt_session:
+                self.chatgpt_status.setText(f"✓ Connected · {self.chatgpt_session.email} · Using ChatGPT plan")
+                self.chatgpt_signin_btn.setText("Reconnect ChatGPT")
+                self.chatgpt_signout_btn.setEnabled(not self.session and not oauth_busy)
+            else:
+                self.chatgpt_status.setText("Not connected · Click Continue with ChatGPT to sign in with your Plus or Pro plan.")
+                self.chatgpt_signin_btn.setText("Continue with ChatGPT")
+                self.chatgpt_signout_btn.setEnabled(False)
+            self.chatgpt_signin_btn.setEnabled(not self.session and not oauth_busy)
+        if hasattr(self, "google_oauth_status"):
+            if self.google_oauth_session:
+                proj = self.google_oauth_project_id.text().strip() or self.google_oauth_session.project_id
+                suffix = f" · Project {proj}" if proj else ""
+                self.google_oauth_status.setText(f"✓ Connected · {self.google_oauth_session.email}{suffix}")
+                self.google_signin_btn.setText("Reconnect Google")
+                self.google_signout_btn.setEnabled(not self.session and not oauth_busy)
+            else:
+                self.google_oauth_status.setText("Not connected · Import your Google Desktop OAuth JSON (or enter Client ID), then sign in.")
+                self.google_signin_btn.setText("Sign in with Google")
+                self.google_signout_btn.setEnabled(False)
+            self.google_signin_btn.setEnabled(
+                not self.session and not oauth_busy and bool(self.google_oauth_client_id.text().strip())
+            )
+            self.google_import_secret_btn.setEnabled(not self.session and not oauth_busy)
+
+    def sign_in_chatgpt(self):
+        if "oauth" in self.busy or self.session:
+            return
+        self.oauth_cancel.set()
+        self.oauth_cancel = Cancellation()
+        cancel = self.oauth_cancel
+        host_id = self.host_id
+        existing = self.chatgpt_session
+        custom_id = self.chatgpt_custom_client_id.text().strip()
+        self.chatgpt_status.setText("Waiting for ChatGPT sign-in in your browser…")
+        self.footer.setText("Complete Sign in with ChatGPT in your browser…")
+
+        def work():
+            session = ChatGPTAuthClient.sign_in(
+                host_id=host_id,
+                existing_session=existing,
+                custom_client_id=custom_id,
+                cancel=cancel,
+                transport=self.transport,
+            )
+            return ("chatgpt", session)
+
+        self.launch("oauth", work)
+
+    def sign_out_chatgpt(self):
+        if self.session:
+            return
+        self.oauth_cancel.set()
+        self.chatgpt_session = None
+        self.preflight.google = None
+        self.available_models = []
+        self.available_models_key = ""
+        self._update_auth_badges()
+        if self.remember.isChecked() and self.config_path.exists():
+            self.save_settings()
+        self.footer.setText("Signed out of ChatGPT.")
+        self.update_ready()
+
+    def import_google_client_secret(self):
+        path = self.file_dialog(title="Import Google Desktop OAuth client_secret.json", filters="JSON files (*.json)")
+        if not path:
+            return
+        try:
+            file = Path(path)
+            if file.stat().st_size > 256 * 1024:
+                raise CoachError("OAuth credentials JSON file is unexpectedly large.")
+            client_id, client_secret, project_id = parse_google_client_secret(file.read_text(encoding="utf-8"))
+            self.google_oauth_client_id.setText(client_id)
+            self.google_oauth_client_secret.setText(client_secret)
+            if project_id:
+                self.google_oauth_project_id.setText(project_id)
+            self.google_oauth_status.setText("Loaded Google Desktop OAuth credentials. Click Sign in with Google to connect.")
+            self.footer.setText("Imported Google Desktop OAuth client_secret.json.")
+        except Exception as exc:
+            self.google_oauth_status.setText(str(exc))
+            self.footer.setText(str(exc))
+        self._update_auth_badges()
+        self.update_ready()
+
+    def sign_in_google(self):
+        if "oauth" in self.busy or self.session:
+            return
+        client_id = self.google_oauth_client_id.text().strip()
+        if not client_id:
+            msg = "Import client_secret.json or enter your Google Desktop OAuth Client ID first."
+            self.google_oauth_status.setText(msg)
+            self.footer.setText(msg)
+            return
+        client_secret = self.google_oauth_client_secret.text().strip()
+        project_id = self.google_oauth_project_id.text().strip()
+        login_hint = self.google_oauth_session.email if self.google_oauth_session else None
+        self.oauth_cancel.set()
+        self.oauth_cancel = Cancellation()
+        cancel = self.oauth_cancel
+        self.google_oauth_status.setText("Waiting for Google sign-in in your browser…")
+        self.footer.setText("Complete Sign in with Google in your browser…")
+
+        def work():
+            session = GoogleOAuthClient.sign_in(
+                client_id=client_id,
+                client_secret=client_secret,
+                project_id=project_id,
+                login_hint=login_hint,
+                cancel=cancel,
+                transport=self.transport,
+            )
+            return ("google", session)
+
+        self.launch("oauth", work)
+
+    def sign_out_google(self):
+        if self.session:
+            return
+        self.oauth_cancel.set()
+        self.google_oauth_session = None
+        self.preflight.google = None
+        self.available_models = []
+        self.available_models_key = ""
+        self._update_auth_badges()
+        if self.remember.isChecked() and self.config_path.exists():
+            self.save_settings()
+        self.footer.setText("Signed out of Google account.")
+        self.update_ready()
+
+    def ensure_fresh_config(self, config: ApiConfig) -> ApiConfig:
+        """Silently refresh expired OAuth access tokens inside worker threads."""
+        from dataclasses import replace as _replace
+        with self.oauth_lock:
+            if config.provider == "chatgpt_subscription":
+                session = self.chatgpt_session
+                if session is None:
+                    raise CoachError("Sign in with ChatGPT in API & audio first.")
+                if session.is_expired():
+                    session = ChatGPTAuthClient.refresh_session(session, transport=self.transport)
+                    self.chatgpt_session = session
+                    if not self.closed:
+                        self.bus.event.emit("oauth_refreshed", session)
+                if session.access_token != config.auth_token:
+                    return _replace(config, auth_token=session.access_token)
+            elif config.provider == "gemini_oauth":
+                session = self.google_oauth_session
+                if session is None:
+                    raise CoachError("Sign in with Google in API & audio first.")
+                if session.is_expired():
+                    session = GoogleOAuthClient.refresh_session(session, transport=self.transport)
+                    self.google_oauth_session = session
+                    if not self.closed:
+                        self.bus.event.emit("oauth_refreshed", session)
+                if session.access_token != config.auth_token:
+                    return _replace(config, auth_token=session.access_token)
+        return config
+
     def config(self):
-        return ApiConfig(self.google_key.text().strip(), self.google_model.currentText().strip(),
-                         self.deepgram_key.text().strip(), self.deepgram_model.text().strip(),
-                         self.audio_language.currentText().strip(), self.speed.currentText())
+        provider = self.current_provider()
+        google_key = ""
+        auth_token = ""
+        google_project = ""
+        if provider == "gemini_api":
+            google_key = self.google_key.text().strip()
+        elif provider == "openai_api":
+            google_key = self.openai_key.text().strip()
+        elif provider == "chatgpt_subscription":
+            auth_token = self.chatgpt_session.access_token if self.chatgpt_session else ""
+        elif provider == "gemini_oauth":
+            auth_token = self.google_oauth_session.access_token if self.google_oauth_session else ""
+            google_project = self.google_oauth_project_id.text().strip() or (
+                self.google_oauth_session.project_id if self.google_oauth_session else ""
+            )
+        return ApiConfig(
+            google_key,
+            self.google_model.currentText().strip(),
+            self.deepgram_key.text().strip(),
+            self.deepgram_model.text().strip(),
+            self.audio_language.currentText().strip(),
+            self.speed.currentText(),
+            provider=provider,
+            auth_token=auth_token,
+            google_project=google_project,
+        )
+
+    def _model_cache_key(self, config: ApiConfig) -> str:
+        return f"{config.provider}:{config.active_secret()}"
 
     def go(self, index):
         self.stack.setCurrentIndex(index)
@@ -1062,7 +1555,7 @@ class MainWindow(QMainWindow):
         if self.session_mode != "partnership":
             self.set_session_mode("partnership")
         if not self.ask_btn.isEnabled():
-            self.footer.setText("Add your Google API key and Partnership company/partner brief first.")
+            self.footer.setText("Connect an AI provider (API key or ChatGPT / Google sign-in) and Partnership dossier first.")
             return
         latest = self.question.toPlainText().strip()
         if not latest and self.transcript_view.turns:
@@ -1105,7 +1598,10 @@ class MainWindow(QMainWindow):
                     self.bus.done.emit(name, result)
             except Exception as exc:
                 if not self.closed:
-                    self.bus.failed.emit(name, safe_error(exc, config.google_key, config.deepgram_key))
+                    self.bus.failed.emit(
+                        name,
+                        safe_error(exc, config.google_key, config.active_secret(), config.deepgram_key),
+                    )
         threading.Thread(target=run, daemon=True, name=name).start()
 
     def _active_context_ready(self) -> bool:
@@ -1117,33 +1613,41 @@ class MainWindow(QMainWindow):
             and len(self.job.toPlainText()) <= MAX_CONTEXT
         )
 
+    def active_mic_device(self) -> dict | None:
+        if not hasattr(self, "mic_devices") or not hasattr(self, "dual_audio"):
+            return None
+        if not self.dual_audio.isChecked():
+            return None
+        return self.mic_devices.currentData()
+
     def update_ready(self, *_):
         if not hasattr(self, "consent"):
             return
         config = self.config()
         device = self.devices.currentData()
+        mic = self.active_mic_device()
         context = self._active_context_ready()
-        tests = self.coach_started or bool(device and self.preflight.audio == config.audio_signature(device))
-        google_ready = bool(config.google_key and config.google_model)
-        source_ready = bool(device and device.get("loopback") and config.deepgram_key)
+        tests = self.coach_started or self.preflight.is_audio_approved(config, device, mic)
+        ai_ready = bool(config.has_ai_credential() and config.google_model)
+        source_ready = bool(((device and device.get("loopback")) or (mic and not mic.get("loopback"))) and config.deepgram_key)
         audio_busy = bool(self.session or self.test_session or "devices" in self.busy)
-        testing = "google_test" in self.busy or "audio_test" in self.busy
+        testing = "google_test" in self.busy or "audio_test" in self.busy or "oauth" in self.busy
         practice_active = hasattr(self, "practice") and (self.practice.active or self.practice.microphone is not None)
         partnership_busy = hasattr(self, "partnership") and self.partnership.busy
-        self.start_btn.setEnabled(not practice_active and source_ready and google_ready and context and self.consent.isChecked() and not audio_busy and not testing and not self.capturing)
+        self.start_btn.setEnabled(not practice_active and source_ready and ai_ready and context and self.consent.isChecked() and not audio_busy and not testing and not self.capturing)
         self.start_btn.setText("Start coach" if tests else "Test + start coach")
-        can_ask = not practice_active and context and google_ready and "answer" not in self.busy and not self.capturing
+        can_ask = not practice_active and context and ai_ready and "answer" not in self.busy and not self.capturing
         self.ask_btn.setEnabled(can_ask)
         self.screenshot_btn.setEnabled(can_ask)
         for btn in getattr(self, "tactical_buttons", []):
             btn.setEnabled(can_ask)
-        self.google_test_btn.setEnabled(not practice_active and bool(config.google_key and config.google_model) and "google_test" not in self.busy and not self.session)
-        self.models_btn.setEnabled(not practice_active and bool(config.google_key) and "models" not in self.busy and not self.session)
-        self.audio_test_btn.setEnabled(not practice_active and bool(config.deepgram_key and device) and not audio_busy)
+        self.google_test_btn.setEnabled(not practice_active and ai_ready and "google_test" not in self.busy and "oauth" not in self.busy and not self.session)
+        self.models_btn.setEnabled(not practice_active and config.has_ai_credential() and "models" not in self.busy and "oauth" not in self.busy and not self.session)
+        self.audio_test_btn.setEnabled(not practice_active and bool(config.deepgram_key and (device or mic)) and not audio_busy)
         self.refresh_btn.setEnabled(not audio_busy)
         self.cancel_btn.setEnabled("answer" in self.busy or (self.speculative and not self.confirmed and self.held_result is not None))
         # Animate Aces Intelligence logo during active loading / generation states
-        setup_busy = bool({"models", "google_test", "audio_test", "devices"} & self.busy)
+        setup_busy = bool({"models", "google_test", "audio_test", "devices", "oauth"} & self.busy)
         answer_busy = "answer" in self.busy
         any_loading = setup_busy or answer_busy or partnership_busy or (hasattr(self, "practice") and self.practice.request_kind is not None)
         self.brand_logo.set_loading(any_loading)
@@ -1152,25 +1656,41 @@ class MainWindow(QMainWindow):
         else:
             self.answer_loading.stop()
         if setup_busy:
-            msg = "Loading Gemini models…" if "models" in self.busy else "Testing Gemini…" if "google_test" in self.busy else "Testing system audio…" if "audio_test" in self.busy else "Scanning audio devices…"
+            pname = self.provider_label(config.provider)
+            msg = (
+                "Waiting for browser sign-in…"
+                if "oauth" in self.busy
+                else f"Loading {pname} models…"
+                if "models" in self.busy
+                else f"Testing {pname}…"
+                if "google_test" in self.busy
+                else "Testing system + mic audio…"
+                if "audio_test" in self.busy
+                else "Scanning audio devices…"
+            )
             self.setup_loading.start(msg)
         else:
             self.setup_loading.stop()
         # Freeze audio credentials and source during tests/sessions; answer settings during sessions.
-        for widget in (self.deepgram_key, self.deepgram_model, self.audio_language, self.devices, self.speed):
+        for widget in (self.deepgram_key, self.deepgram_model, self.audio_language, self.devices, self.mic_devices, self.dual_audio, self.speed):
             widget.setEnabled(not audio_busy)
-        for widget in (self.google_key, self.google_model):
-            widget.setEnabled(not self.session)
+        for widget in (self.provider_mode, self.google_key, self.openai_key, self.google_model,
+                       self.chatgpt_custom_client_id, self.google_oauth_client_id,
+                       self.google_oauth_client_secret, self.google_oauth_project_id):
+            widget.setEnabled(not self.session and "oauth" not in self.busy)
+        self._update_auth_badges()
         for source, clone in getattr(self, "coaching_clones", []):
             clone.setEnabled(source.isEnabled())
         if self.session:
             self.readiness.setText("●  SESSION ACTIVE")
-        elif tests and context:
+        elif tests and context and ai_ready:
             self.readiness.setText("✓  READY · PARTNERSHIP" if self.session_mode == "partnership" else "✓  READY TO COACH")
         else:
             missing = []
+            if not ai_ready:
+                missing.append("AI sign-in / key")
             if not tests:
-                missing.append("system-audio check")
+                missing.append("audio check")
             if not context:
                 missing.append("company + partner brief" if self.session_mode == "partnership" else "resume + job")
             self.readiness.setText("Needs " + " & ".join(missing))
@@ -1181,43 +1701,94 @@ class MainWindow(QMainWindow):
         self.update_ready()
 
     def audio_changed(self, *_):
-        self.preflight.audio = None
+        self.preflight.clear_audio()
         self.audio_status.setText("Not tested · run a new speech test after changes.")
         self.update_ready()
 
     def load_models(self):
         config = self.config()
-        self.footer.setText("Loading models available to this Google API key…")
-        self.launch("models", lambda: (config.google_key, list_google_models(config.google_key)))
+        pname = self.provider_label(config.provider)
+        self.footer.setText(f"Loading models available to your {pname} account…")
+
+        def work():
+            active = self.ensure_fresh_config(config)
+            if active.is_openai():
+                models = list_openai_models(active.active_secret(), transport=self.transport)
+            elif active.provider == "gemini_oauth":
+                models = list_google_models("", auth_token=active.auth_token, project_id=active.google_project)
+            else:
+                models = list_google_models(active.google_key)
+            return self._model_cache_key(active), active.provider, models
+
+        self.launch("models", work)
 
     def refresh_devices(self):
-        self.preflight.audio = None
-        self.launch("devices", list_devices)
+        self.preflight.clear_audio()
+
+        def discover():
+            devices = list(list_devices())
+            try:
+                mics = list_devices("microphone")
+            except Exception:
+                mics = []
+            seen = {(d.get("index"), d.get("name"), d.get("loopback")) for d in devices}
+            for mic in mics:
+                key = (mic.get("index"), mic.get("name"), mic.get("loopback"))
+                if key not in seen:
+                    devices.append(mic)
+            return devices
+
+        self.launch("devices", discover)
 
     def test_google(self):
         config = self.config()
         self.preflight.google = None
         self.google_status.setText("Generating a real test answer…")
-        self.launch("google_test", lambda: (config.google_signature(), stream_google(
-            config, "Connectivity test only: reply with one short sentence saying you are ready to coach.", lambda _: None)))
+
+        def work():
+            active = self.ensure_fresh_config(config)
+            streamer = stream_openai if active.is_openai() else stream_google
+            text = streamer(
+                active,
+                "Connectivity test only: reply with one short sentence saying you are ready to coach.",
+                lambda _: None,
+            )
+            return active.google_signature(), active.provider, text
+
+        self.launch("google_test", work)
 
     def test_audio(self, start_after=False):
         self.start_after_test = start_after
-        config, device = self.config(), self.devices.currentData()
-        if not device:
+        config = self.config()
+        device = self.devices.currentData()
+        mic = self.active_mic_device()
+        if not device and not mic:
             return
-        self.preflight.audio = None
-        self.audio_status.setText("Testing system audio for 4 seconds… play speech through the selected headphones or speakers.")
+        self.preflight.clear_audio()
+        if device and mic:
+            self.audio_status.setText("Testing system audio + microphone together for 4 seconds… play audio OR speak into your mic to approve both.")
+        elif device:
+            self.audio_status.setText("Testing system audio for 4 seconds… play speech through the selected headphones or speakers.")
+        else:
+            self.audio_status.setText("Testing microphone for 4 seconds… speak clearly into your selected microphone.")
         self.test_meter.setValue(0)
-        self.test_session = LiveSession(config, device, lambda k, v: self.bus.event.emit("test_" + k, v), duration=4)
+        self.mic_test_meter.setValue(0)
+        emit = lambda k, v: self.bus.event.emit("test_" + k, v)
+        if device and mic:
+            self.test_session = DualAudioSession(config, device, mic, emit, duration=4)
+        elif device:
+            self.test_session = LiveSession(config, device, emit, duration=4, source="system")
+        else:
+            self.test_session = LiveSession(config, mic, emit, duration=4, source="microphone")
         session = self.test_session
-        sig = config.audio_signature(device)
+        creds_sig = config.audio_credentials_signature()
+        tested_devices = (device, mic)
 
         def work():
             text = session.run()
             if not text.strip():
-                raise CoachError("No speech recognized. Play spoken audio through the selected output, then test again.")
-            return sig, text
+                raise CoachError("No speech recognized. Play spoken audio or speak into your mic, then test again.")
+            return creds_sig, tested_devices, text
         self.launch("audio_test", work)
 
     def on_done(self, name, result):
@@ -1227,43 +1798,94 @@ class MainWindow(QMainWindow):
                 return
             name = "answer"
         self.busy.discard(name)
+        if name == "oauth":
+            kind, session = result
+            if kind == "chatgpt":
+                self.chatgpt_session = session
+                self.set_provider_mode("chatgpt_subscription")
+                self.footer.setText(f"Connected ChatGPT ({session.email}). Loading available models…")
+            else:
+                self.google_oauth_session = session
+                self.set_provider_mode("gemini_oauth")
+                self.footer.setText(f"Connected Google account ({session.email}). Loading available models…")
+            self.preflight.google = None
+            self._update_auth_badges()
+            if self.remember.isChecked():
+                self.save_settings()
+            self.update_ready()
+            QTimer.singleShot(0, self.load_models)
+            return
         if name == "models":
-            key, models = result
-            if key == self.config().google_key:
-                self.available_models, self.available_models_key = list(models), key
+            if len(result) == 3:
+                cache_key, provider, models = result
+                matches = cache_key == self._model_cache_key(self.config())
+            else:
+                cache_key, models = result
+                provider = self.current_provider()
+                matches = cache_key in (self.config().google_key, self._model_cache_key(self.config()))
+            if matches:
+                self.available_models, self.available_models_key = list(models), self._model_cache_key(self.config())
                 previous = self.google_model.currentText()
                 self.google_model.clear()
                 self.google_model.addItems(models)
                 if previous in models:
                     self.google_model.setCurrentText(previous)
                 else:
-                    fast = preferred_flash(models)
+                    fast = preferred_openai_model(models) if provider in ("chatgpt_subscription", "openai_api") else preferred_flash(models)
                     self.google_model.setCurrentText(fast)
-                self.footer.setText(f"Loaded {len(models)} models. Select one and test its answer.")
+                self.footer.setText(f"Loaded {len(models)} {self.provider_label(provider)} models. Select one and test its answer.")
         elif name == "devices":
             self.devices.clear()
+            self.mic_devices.blockSignals(True)
+            self.mic_devices.clear()
+            self.mic_devices.addItem("None (system audio only)", None)
+            default_mic_idx = 0
             for device in result:
-                if not device.get("loopback"):
-                    continue
-                kind = "System audio" if device["loopback"] else "Microphone / input"
-                self.devices.addItem(f"{kind}: {device['name']}" + (" [default]" if device["default"] else ""), device)
-            if not result:
-                self.audio_status.setText("No system-audio devices found. Connect headphones or speakers, then refresh.")
+                if device.get("loopback"):
+                    self.devices.addItem(
+                        f"System audio: {device['name']}" + (" [default]" if device.get("default") else ""),
+                        device,
+                    )
+                else:
+                    self.mic_devices.addItem(
+                        f"Microphone: {device['name']}" + (" [default]" if device.get("default") else ""),
+                        device,
+                    )
+                    if device.get("default") and default_mic_idx == 0:
+                        default_mic_idx = self.mic_devices.count() - 1
+            if default_mic_idx > 0:
+                self.mic_devices.setCurrentIndex(default_mic_idx)
+            self.mic_devices.blockSignals(False)
+            if self.devices.count() == 0 and self.mic_devices.count() <= 1:
+                self.audio_status.setText("No audio devices found. Connect headphones, speakers, or a microphone, then refresh.")
         elif name == "google_test":
-            sig, text = result
+            if len(result) == 3:
+                sig, provider, text = result
+            else:
+                sig, text = result
+                provider = self.current_provider()
             if sig == self.config().google_signature():
                 self.preflight.google = sig
                 self.google_status.setText("✓ Answer test passed: " + text[:240])
-                self.status_strip.gemini.setText("Gemini: ready")
+                self.status_strip.gemini.setText(f"{self.provider_label(provider)}: ready")
             else:
                 self.google_status.setText("Settings changed during testing. Test again.")
         elif name == "audio_test":
             self.test_session = None
-            sig, text = result
-            if sig == self.config().audio_signature(self.devices.currentData()):
-                self.preflight.audio = sig
+            config = self.config()
+            if len(result) == 3:
+                creds_sig, tested_devices, text = result
+                valid = creds_sig == config.audio_credentials_signature()
+                approved_set = tuple(d for d in (*tested_devices, self.devices.currentData(), self.mic_devices.currentData()) if d is not None)
+            else:
+                sig, text = result
+                valid = sig == config.audio_signature(self.devices.currentData())
+                approved_set = tuple(d for d in (self.devices.currentData(), self.mic_devices.currentData()) if d is not None)
+            if valid:
+                self.preflight.approve_audio(config, *approved_set)
                 self.status_strip.deepgram.setText("Deepgram: ready")
-                self.audio_status.setText("✓ System audio ready for this app session. Heard: “" + text[:350] + "”")
+                both_note = " (system + mic approved)" if (self.devices.currentData() and self.mic_devices.currentData()) else ""
+                self.audio_status.setText(f"✓ Audio ready for this app session{both_note}. Heard: “" + text[:350] + "”")
                 if self.start_after_test:
                     self.start_after_test = False
                     QTimer.singleShot(0, self.start_session)
@@ -1289,10 +1911,18 @@ class MainWindow(QMainWindow):
                 return
             name = "answer"
         self.busy.discard(name)
-        self.status_strip.show_error(self.plain_error(message), "API & audio" if name in ("google_test", "models", "audio_test", "devices", "session", "answer") else "Your context")
+        self.status_strip.show_error(
+            self.plain_error(message),
+            "API & audio" if name in ("oauth", "google_test", "models", "audio_test", "devices", "session", "answer") else "Your context",
+        )
+        if name == "oauth":
+            if self.current_provider() == "chatgpt_subscription":
+                self.chatgpt_status.setText("Sign-in failed · " + message)
+            else:
+                self.google_oauth_status.setText("Sign-in failed · " + message)
         if name == "answer":
             self.status_strip.set_answer("idle")
-            self.status_strip.gemini.setText("Gemini: error")
+            self.status_strip.gemini.setText(f"{self.provider_label()}: error")
             entry = next((e for e in self.answer_workspace.entries if e.epoch == self.answer_epoch), None)
             if entry:
                 self.answer_workspace.update_answer(self.answer_epoch, entry.text, "error")
@@ -1318,6 +1948,16 @@ class MainWindow(QMainWindow):
         self.update_ready()
 
     def on_event(self, kind, value):
+        if kind == "oauth_refreshed":
+            if isinstance(value, AuthSession):
+                if value.provider == "chatgpt_subscription":
+                    self.chatgpt_session = value
+                elif value.provider == "google_oauth":
+                    self.google_oauth_session = value
+                self._update_auth_badges()
+                if self.remember.isChecked():
+                    self.save_settings()
+            return
         if kind == "answer_recovery":
             epoch, info = value
             if epoch != self.answer_epoch:
@@ -1334,8 +1974,12 @@ class MainWindow(QMainWindow):
         if kind.startswith("test_"):
             if kind == "test_level":
                 self.test_meter.setValue(value)
+            elif kind == "test_mic_level":
+                self.mic_test_meter.setValue(value)
             elif kind == "test_interim":
-                self.audio_status.setText("Testing… “" + str(value)[:250] + "”")
+                self.audio_status.setText("Testing System… “" + str(value)[:220] + "”")
+            elif kind == "test_mic_interim":
+                self.audio_status.setText("Testing Mic… “" + str(value)[:220] + "”")
             return
         if kind == "timing":
             if value[0] == "last_speech" and self.speculative and not self.confirmed and self.gate.sent:
@@ -1360,9 +2004,25 @@ class MainWindow(QMainWindow):
             self.status_strip.deepgram.setText("Deepgram: " + ("receiving" if str(value).startswith("Listening") else "reconnecting" if "reconnecting" in str(value).lower() else "connecting"))
         elif kind == "level":
             self.meter.setValue(value)
+        elif kind == "mic_level":
+            self.mic_level_value = int(value)
+        elif kind == "mic_interim":
+            if not self.interim.text().strip() or self.interim.text().startswith("You: "):
+                self.interim.setText(("You: " + str(value))[-250:])
+        elif kind == "mic_final":
+            stamp = time.strftime("%H:%M:%S")
+            entry = f"[{stamp}] You: {value}"
+            self.transcript.append(entry)
+            self.transcript_view.appendPlainText(entry)
+            if self.interim.text().startswith("You: "):
+                self.interim.setText("")
         elif kind == "final":
             stamp = time.strftime("%H:%M:%S")
-            entry = f"[{stamp}] {value}"
+            if self.active_mic_device() is not None:
+                speaker = "Partner" if self.session_mode == "partnership" else "Interviewer"
+                entry = f"[{stamp}] {speaker}: {value}"
+            else:
+                entry = f"[{stamp}] {value}"
             self.transcript.append(entry)
             self.transcript_view.appendPlainText(entry)
             self.interim.setText("")
@@ -1426,7 +2086,7 @@ class MainWindow(QMainWindow):
             visible = self.answer_workspace.update_answer(pending[0], pending[1])
             if self.mini:
                 self.mini_browser.render(pending[1])
-            self.status_strip.gemini.setText("Gemini: receiving")
+            self.status_strip.gemini.setText(f"{self.provider_label()}: receiving")
             self.status_strip.set_answer("streaming")
             if (visible or self.mini) and self.turn_timing and "first_render" not in self.turn_timing.stamps:
                 self.render_wait = (self.answer_epoch, self.turn_timing)
@@ -1454,11 +2114,23 @@ class MainWindow(QMainWindow):
             self.timer.stop()
             self.generate(self.hypothesis, speculative=True, automatic=True)
 
+    def _prewarm_transport(self, provider: str | None = None):
+        mode = provider or self.current_provider()
+        if mode in ("chatgpt_subscription", "openai_api"):
+            try:
+                self.transport.prewarm(mode)
+            except TypeError:
+                self.transport.prewarm()
+        else:
+            self.transport.prewarm()
+
     def start_session(self):
         if not self.start_btn.isEnabled():
             return
-        config, device = self.config(), self.devices.currentData()
-        if not self.coach_started and self.preflight.audio != config.audio_signature(device):
+        config = self.config()
+        device = self.devices.currentData()
+        mic = self.active_mic_device()
+        if not self.coach_started and not self.preflight.is_audio_approved(config, device, mic):
             self.test_audio(start_after=True)
             return
         self.pending_auto = ""
@@ -1472,8 +2144,12 @@ class MainWindow(QMainWindow):
             self.prompt_signature = (self.resume.toPlainText(), self.job.toPlainText())
         self.gate = TurnGate()
         self.audio_stamps = {}
-        self.transport.prewarm()
-        self.session = ContinuousSession(config, device, self.bus.event.emit)
+        self.mic_level_value = 0
+        self._prewarm_transport(config.provider)
+        if mic is not None:
+            self.session = ContinuousSession(config, device, self.bus.event.emit, mic_device=mic)
+        else:
+            self.session = ContinuousSession(config, device, self.bus.event.emit)
         self.started_at = time.monotonic()
         self.clock.start()
         self.stop_btn.setEnabled(True)
@@ -1506,7 +2182,7 @@ class MainWindow(QMainWindow):
 
     def tick(self):
         if "answer" not in self.busy:
-            self.transport.prewarm()
+            self._prewarm_transport(self.current_provider())
         seconds = int(time.monotonic() - self.started_at) if self.started_at else 0
         self.elapsed.setText(f"SESSION  {seconds // 60:02d}:{seconds % 60:02d}")
 
@@ -1577,7 +2253,7 @@ class MainWindow(QMainWindow):
         cancel = self.answer_cancel
         config, timing = self.config(), self.turn_timing
         fallback_enabled = self.fallback_enabled.isChecked()
-        models = tuple(self.available_models) if self.available_models_key == config.google_key else ()
+        models = tuple(self.available_models) if self.available_models_key == self._model_cache_key(config) else ()
         self.recovery_status.setText("Automatic fallback ready" if fallback_enabled else "Automatic fallback off")
         self.answer_workspace.begin(
             epoch,
@@ -1587,28 +2263,35 @@ class MainWindow(QMainWindow):
         )
         self.answer_workspace.entries[-1].timing = self.turn_timing
         self.status_strip.set_answer("waiting")
-        self.status_strip.gemini.setText("Gemini: requesting")
+        pname = self.provider_label(config.provider)
+        self.status_strip.gemini.setText(f"{pname}: requesting")
         self.footer.setText(
             "Early draft · waiting for final transcript"
             if speculative
-            else ("ACES Ally is drafting partnership guidance…" if is_partnership else "Gemini is preparing your answer…")
+            else ("ACES Ally is drafting partnership guidance…" if is_partnership else f"{pname} is preparing your answer…")
         )
         self.busy.add("answer")
         self.update_ready()
         def work():
+            active_cfg = config
             try:
-                answer = stream_with_fallback(config, prompt, lambda text: self.queue_render(epoch, text), cancel,
+                active_cfg = self.ensure_fresh_config(config)
+                streamer = stream_openai if active_cfg.is_openai() else stream_google
+                answer = stream_with_fallback(active_cfg, prompt, lambda text: self.queue_render(epoch, text), cancel,
                                        screenshot=screenshot, transport=self.transport,
                                        timing=lambda stage: self.latency.mark(timing, stage),
                                        enabled=fallback_enabled, models=models, attempts=timing.attempts,
-                                       stream=stream_google,
+                                       stream=streamer,
                                        progress=lambda info: self.bus.event.emit("answer_recovery", (epoch, info)),
                                        system_prompt=system_prompt)
                 if not self.closed:
                     self.bus.done.emit(f"answer:{epoch}", (epoch, question, answer))
             except Exception as exc:
                 if not self.closed:
-                    self.bus.failed.emit(f"answer:{epoch}", safe_error(exc, config.google_key, config.deepgram_key))
+                    self.bus.failed.emit(
+                        f"answer:{epoch}",
+                        safe_error(exc, active_cfg.google_key, active_cfg.active_secret(), active_cfg.deepgram_key),
+                    )
         threading.Thread(target=work, daemon=True, name=f"answer:{epoch}").start()
 
     def cancel_answer(self, suppress=True):
@@ -1721,7 +2404,9 @@ class MainWindow(QMainWindow):
         dialog.exec()
 
     def change_opacity(self, value):
-        self.setWindowOpacity(value / 100)
+        self._pre_stealth_opacity = value
+        if not self.stealth_hidden:
+            self.setWindowOpacity(value / 100)
         self.opacity_label.setText(f"Opacity {value}%")
 
     def change_answer_font(self, value):
@@ -1742,8 +2427,14 @@ class MainWindow(QMainWindow):
         self.timer.stop()
         self.pending_auto = ""
         self.update_ready()
-        self.hide()
-        QTimer.singleShot(220, lambda: self.finish_capture(screen))
+        # In Stealth Overlay / Compact bar mode, use Ghostly zero-opacity hide so WDA_EXCLUDEFROMCAPTURE is preserved.
+        if self.shell_mode != "Standard":
+            self._capture_used_opacity = True
+            self.setWindowOpacity(0.0)
+        else:
+            self._capture_used_opacity = False
+            self.hide()
+        QTimer.singleShot(200, lambda: self.finish_capture(screen))
 
     def finish_capture(self, screen):
         if self.closed:
@@ -1765,6 +2456,10 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             failure = str(exc)
         finally:
+            if getattr(self, "_capture_used_opacity", False):
+                self._capture_used_opacity = False
+                if not self.stealth_hidden:
+                    self.setWindowOpacity(self.opacity.value() / 100.0)
             self.show()
             self.raise_()
             self.capturing = False
@@ -1821,8 +2516,16 @@ class MainWindow(QMainWindow):
     def save_settings(self):
         try:
             config = self.config()
-            data = {"google_model": config.google_model, "deepgram_model": config.deepgram_model,
-                    "audio_language": config.language, "capture_protection": self.protection.isChecked(),
+            data = {"provider_mode": self.current_provider(),
+                    "host_id": self.host_id,
+                    "chatgpt_custom_client_id": self.chatgpt_custom_client_id.text().strip(),
+                    "google_oauth_client_id": self.google_oauth_client_id.text().strip(),
+                    "google_oauth_project_id": self.google_oauth_project_id.text().strip(),
+                    "google_model": config.google_model, "deepgram_model": config.deepgram_model,
+                    "audio_language": config.language, "dual_audio": self.dual_audio.isChecked(),
+                    "capture_protection": self.protection.isChecked(),
+                    "hide_taskbar": self.hide_taskbar.isChecked(),
+                    "global_hotkeys": self.global_hotkeys_enabled.isChecked(),
                     "opacity": self.opacity.value(), "answer_font": self.answer_font.value(),
                     "layout_mode": self.layout_mode.currentIndex(), "panel_sizes": self.coach_splitter.sizes(),
                     "window_size": self.normal_window_size(), "response_speed": self.speed.currentText(),
@@ -1835,14 +2538,29 @@ class MainWindow(QMainWindow):
                     "key_points_first": self.answer_workspace.key_first.isChecked(),
                     "view_preset": self.layout_mode.currentText(), "always_on_top": self.on_top.isChecked()}
             if self.remember.isChecked():
-                data["encrypted_keys"] = encrypt_keys(json.dumps({"google": config.google_key, "deepgram": config.deepgram_key}))
+                secret_blob = {
+                    "google": self.google_key.text().strip(),
+                    "openai": self.openai_key.text().strip(),
+                    "deepgram": self.deepgram_key.text().strip(),
+                    "google_oauth_client_secret": self.google_oauth_client_secret.text().strip(),
+                    "chatgpt_session": self.chatgpt_session.to_dict() if self.chatgpt_session else None,
+                    "google_oauth_session": self.google_oauth_session.to_dict() if self.google_oauth_session else None,
+                }
+                data["encrypted_keys"] = encrypt_keys(json.dumps(secret_blob))
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
             temp = self.config_path.with_suffix(".tmp")
             temp.write_text(json.dumps(data, indent=2), encoding="utf-8")
             temp.replace(self.config_path)
-            self.footer.setText("Settings saved. One system-audio check is needed per app session.")
+            self.footer.setText("Settings saved. One audio check approves both system and mic for this session.")
         except Exception as exc:
-            self.footer.setText(safe_error(exc, self.google_key.text(), self.deepgram_key.text()))
+            self.footer.setText(safe_error(
+                exc,
+                self.google_key.text(),
+                self.openai_key.text(),
+                self.deepgram_key.text(),
+                self.chatgpt_session.access_token if self.chatgpt_session else "",
+                self.google_oauth_session.access_token if self.google_oauth_session else "",
+            ))
 
     def load_settings(self):
         try:
@@ -1852,6 +2570,13 @@ class MainWindow(QMainWindow):
             if source is None:
                 return
             data = json.loads(source.read_text(encoding="utf-8"))
+            if isinstance(data.get("host_id"), str) and data["host_id"].strip():
+                self.host_id = data["host_id"].strip()
+            self.chatgpt_custom_client_id.setText(str(data.get("chatgpt_custom_client_id", "")))
+            self.google_oauth_client_id.setText(str(data.get("google_oauth_client_id", "")))
+            self.google_oauth_project_id.setText(str(data.get("google_oauth_project_id", "")))
+            if data.get("provider_mode") in ("gemini_api", "chatgpt_subscription", "gemini_oauth", "openai_api"):
+                self.set_provider_mode(data["provider_mode"])
             self.shell_geometries = data.get('shell_geometries', {})
             self.overlay_accent.setCurrentText(data.get('overlay_accent', 'Aces Blue'))
             stored = data.get('shortcuts', {})
@@ -1868,6 +2593,9 @@ class MainWindow(QMainWindow):
             self.show_splash.setChecked(bool(data.get("show_splash", True)))
             self.answer_workspace.key_first.setChecked(bool(data.get("key_points_first", True)))
             self.on_top.setChecked(bool(data.get("always_on_top", False)))
+            self.dual_audio.setChecked(bool(data.get("dual_audio", True)))
+            self.hide_taskbar.setChecked(bool(data.get("hide_taskbar", True)))
+            self.global_hotkeys_enabled.setChecked(bool(data.get("global_hotkeys", True)))
             self.speed.setCurrentText(data.get("response_speed", "Fast"))
             self.fallback_enabled.setChecked(bool(data.get("automatic_answer_fallback", True)))
             if data.get("session_mode") in ("interview", "partnership"):
@@ -1889,12 +2617,17 @@ class MainWindow(QMainWindow):
             if data.get("encrypted_keys"):
                 keys = json.loads(decrypt_keys(data["encrypted_keys"]))
                 self.google_key.setText(keys.get("google", ""))
+                self.openai_key.setText(keys.get("openai", ""))
                 self.deepgram_key.setText(keys.get("deepgram", ""))
+                self.google_oauth_client_secret.setText(keys.get("google_oauth_client_secret", ""))
+                self.chatgpt_session = AuthSession.from_dict(keys.get("chatgpt_session"))
+                self.google_oauth_session = AuthSession.from_dict(keys.get("google_oauth_session"))
                 self.remember.setChecked(True)
+            self._update_auth_badges()
             if data.get("mini_bar"):
                 QTimer.singleShot(0, lambda: self.mini_action.setChecked(True))
         except Exception:
-            self.footer.setText("Saved settings could not be loaded. Paste your keys again.")
+            self.footer.setText("Saved settings could not be loaded. Paste your keys or sign in again.")
             self.status_strip.show_error("Saved settings could not be loaded. Review your API keys and preferences.")
 
     def file_dialog(self, save=False, title="Select file", filters="All files (*)"):
@@ -1981,6 +2714,8 @@ class MainWindow(QMainWindow):
             print(self.latency.dumps(), flush=True)
         self.closed = True
         self.overlay_poll.stop()
+        if hasattr(self, "global_hotkeys"):
+            self.global_hotkeys.unregister_all()
         self.practice.shutdown()
         if hasattr(self, "partnership"):
             self.partnership.shutdown()
@@ -1995,6 +2730,7 @@ class MainWindow(QMainWindow):
         self.timer.stop()
         self.clock.stop()
         self.answer_cancel.set()
+        self.oauth_cancel.set()
         if self.session:
             self.session.stop()
         if self.test_session:

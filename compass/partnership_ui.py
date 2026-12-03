@@ -54,12 +54,13 @@ class PartnershipPage(QWidget):
     changed = Signal()
     launchLiveRequested = Signal()
 
-    def __init__(self, get_config, get_language, get_session_data, transport, parent=None):
+    def __init__(self, get_config, get_language, get_session_data, transport, parent=None, refresh_config=None):
         super().__init__(parent)
         self.get_config = get_config
         self.get_language = get_language
         self.get_session_data = get_session_data
         self.transport = transport
+        self.refresh_config = refresh_config
         self.closed = False
         self.epoch = 0
         self.active_kind: str | None = None
@@ -414,8 +415,8 @@ class PartnershipPage(QWidget):
             ctx = self.context()
             ctx.validate()
             config = self.get_config()
-            if not config.google_key:
-                raise CoachError("Add your Google API key in API & audio first.")
+            if not config.has_ai_credential():
+                raise CoachError("Add an API key or sign in with ChatGPT / Google in API & audio first.")
         except Exception as exc:
             self.status.setText(str(exc))
             return
@@ -428,16 +429,21 @@ class PartnershipPage(QWidget):
         cancel = self.cancel
         lang = self.get_language()
         self._set_busy("brief", "Building battlecard…")
-        self.status.setText("Generating grounded pre-meeting battlecard with Gemini…")
+        provider_label = "ChatGPT / OpenAI" if config.is_openai() else "Gemini"
+        self.status.setText(f"Generating grounded pre-meeting battlecard with {provider_label}…")
 
         def work():
+            active_cfg = config
+
             def emit_chunk(txt):
                 if not self.closed:
                     self.bus.chunk.emit(epoch, "brief", txt)
 
             try:
+                if self.refresh_config is not None:
+                    active_cfg = self.refresh_config(active_cfg)
                 result = generate_partnership_brief(
-                    config,
+                    active_cfg,
                     ctx,
                     emit_chunk,
                     cancel=cancel,
@@ -448,7 +454,10 @@ class PartnershipPage(QWidget):
                     self.bus.done.emit(epoch, "brief", result)
             except Exception as exc:
                 if not self.closed:
-                    self.bus.failed.emit(epoch, "brief", safe_error(exc, config.google_key, config.deepgram_key))
+                    self.bus.failed.emit(
+                        epoch, "brief",
+                        safe_error(exc, active_cfg.google_key, active_cfg.active_secret(), active_cfg.deepgram_key),
+                    )
 
         threading.Thread(target=work, daemon=True, name=f"partnership:brief:{epoch}").start()
 
@@ -459,8 +468,8 @@ class PartnershipPage(QWidget):
             ctx = self.context()
             ctx.validate()
             config = self.get_config()
-            if not config.google_key:
-                raise CoachError("Add your Google API key in API & audio first.")
+            if not config.has_ai_credential():
+                raise CoachError("Add an API key or sign in with ChatGPT / Google in API & audio first.")
             transcript, notes, _answers = self.get_session_data()
             if not transcript and not self.commitments and not notes:
                 raise CoachError("Capture a meeting transcript, add session notes, or log commitments first.")
@@ -480,13 +489,17 @@ class PartnershipPage(QWidget):
         self.status.setText("Generating post-meeting summary and partner follow-up email…")
 
         def work():
+            active_cfg = config
+
             def emit_chunk(txt):
                 if not self.closed:
                     self.bus.chunk.emit(epoch, "followup", txt)
 
             try:
+                if self.refresh_config is not None:
+                    active_cfg = self.refresh_config(active_cfg)
                 result = generate_meeting_followup(
-                    config,
+                    active_cfg,
                     ctx,
                     list(transcript),
                     commitments,
@@ -500,7 +513,10 @@ class PartnershipPage(QWidget):
                     self.bus.done.emit(epoch, "followup", result)
             except Exception as exc:
                 if not self.closed:
-                    self.bus.failed.emit(epoch, "followup", safe_error(exc, config.google_key, config.deepgram_key))
+                    self.bus.failed.emit(
+                        epoch, "followup",
+                        safe_error(exc, active_cfg.google_key, active_cfg.active_secret(), active_cfg.deepgram_key),
+                    )
 
         threading.Thread(target=work, daemon=True, name=f"partnership:followup:{epoch}").start()
 

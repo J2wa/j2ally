@@ -146,16 +146,24 @@ ACCENTS = {'Aces Blue': '#6fa8ff', 'Periwinkle': '#8aa4ff', 'Mint': '#83dbbe', '
 def overlay_styles(accent='Aces Blue'):
     c = dict(OVERLAY, accent=ACCENTS.get(accent, OVERLAY['accent']))
     return f"""
-QWidget#overlayRoot {{ background: {c['ink']}; color: {c['text']}; font-family: Inter, 'Segoe UI'; font-size: 13px; }}
-QWidget#overlayRoot QFrame#panel {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 16px; }}
+QWidget#overlayRoot {{ background: {c['ink']}; color: {c['text']}; font-family: Inter, 'Segoe UI'; font-size: 13px; border: 1px solid rgba(111, 168, 255, 65); border-radius: 18px; }}
+QWidget#overlayRoot QFrame#pillBar {{ background: rgba(15, 20, 32, 242); border: 1px solid rgba(255, 255, 255, 28); border-radius: 22px; }}
+QWidget#overlayRoot QFrame#panel {{ background: rgba(15, 20, 32, 236); border: 1px solid rgba(255, 255, 255, 20); border-radius: 16px; }}
 QWidget#overlayRoot QLabel {{ color: {c['text']}; background: transparent; border: 0; }}
 QWidget#overlayRoot QLabel[muted="true"] {{ color: {c['muted']}; }}
-QWidget#overlayRoot QPushButton, QWidget#overlayRoot QComboBox, QWidget#overlayRoot QLineEdit {{ background: {c['raised']}; color: {c['text']}; border: 1px solid {c['border']}; border-radius: 10px; padding: 4px 8px; min-height: 28px; }}
+QWidget#overlayRoot QLabel#stealthPill {{ background: rgba(61, 220, 151, 28); color: {c['success']}; border: 1px solid rgba(61, 220, 151, 90); border-radius: 10px; padding: 2px 8px; font-size: 11px; font-weight: 700; }}
+QWidget#overlayRoot QLabel#stealthPill[ghost="true"] {{ background: rgba(111, 168, 255, 36); color: {c['accent']}; border: 1px solid {c['accent']}; }}
+QWidget#overlayRoot QPushButton, QWidget#overlayRoot QComboBox, QWidget#overlayRoot QLineEdit {{ background: rgba(25, 32, 48, 235); color: {c['text']}; border: 1px solid rgba(255, 255, 255, 22); border-radius: 11px; padding: 3px 8px; min-height: 26px; font-weight: 600; font-size: 12px; }}
+QWidget#overlayRoot QPushButton:hover {{ background: rgba(42, 54, 80, 245); border-color: rgba(255, 255, 255, 42); }}
 QWidget#overlayRoot QPushButton:focus, QWidget#overlayRoot QLineEdit:focus, QWidget#overlayRoot QComboBox:focus {{ border: 2px solid {c['accent']}; }}
-QWidget#overlayRoot QPushButton#primary, QWidget#overlayRoot QPushButton:checked, QWidget#overlayRoot QLabel#mark {{ background: {c['accent']}; color: {c['ink']}; border-radius: 10px; }}
-QWidget#overlayRoot QLabel#timer {{ background: {c['red']}; color: {c['white']}; padding: 5px 8px; border-radius: 10px; }}
-QWidget#overlayRoot QFrame#divider {{ background: {c['border']}; border: 0; }}
+QWidget#overlayRoot QPushButton#primary, QWidget#overlayRoot QPushButton:checked, QWidget#overlayRoot QLabel#mark {{ background: {c['accent']}; color: {c['ink']}; border-color: {c['accent']}; border-radius: 11px; font-weight: 700; }}
+QWidget#overlayRoot QPushButton#ghostBtn {{ background: rgba(255, 255, 255, 14); color: {c['muted']}; border: 1px solid rgba(255, 255, 255, 20); border-radius: 11px; padding: 3px 8px; font-size: 12px; }}
+QWidget#overlayRoot QPushButton#ghostBtn:hover {{ color: {c['text']}; background: rgba(255, 255, 255, 26); }}
+QWidget#overlayRoot QLabel#timer {{ background: rgba(201, 37, 45, 225); color: {c['white']}; padding: 4px 8px; border-radius: 10px; font-family: Consolas, monospace; font-size: 11px; font-weight: 700; min-width: 52px; }}
+QWidget#overlayRoot QFrame#divider {{ background: rgba(255, 255, 255, 26); border: 0; }}
 QWidget#overlayRoot QFrame#caret {{ background: {c['accent']}; border: 0; }}
-QWidget#overlayRoot QTextBrowser {{ background: {c['panel']}; color: {c['text']}; border: 0; padding: 8px; }}
+QWidget#overlayRoot QTextBrowser {{ background: transparent; color: {c['text']}; border: 0; padding: 8px; }}
 QWidget#overlayRoot QPushButton:disabled {{ color: {c['muted']}; }}
+QWidget#overlayRoot QSlider::groove:horizontal {{ height: 4px; background: rgba(255, 255, 255, 28); border-radius: 2px; }}
+QWidget#overlayRoot QSlider::handle:horizontal {{ width: 12px; height: 12px; margin: -4px 0; border-radius: 6px; background: {c['accent']}; }}
 """

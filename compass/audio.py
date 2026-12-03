@@ -57,6 +57,11 @@ def list_microphones():
     return list_devices("microphone")
 
 
+def list_all_devices() -> list[dict]:
+    """Return both system loopback and microphone devices in a single list."""
+    return list_devices("system") + list_devices("microphone")
+
+
 def deepgram_url(config: ApiConfig, device: dict) -> str:
     return "wss://api.deepgram.com/v1/listen?" + urlencode({
         "model": config.deepgram_model, "language": config.language,
@@ -137,12 +142,12 @@ class LiveSession:
         self.stop_event.set()
 
     def run(self) -> str:
-        if self.source not in ("system", "practice_microphone"):
+        if self.source not in ("system", "microphone", "practice_microphone"):
             raise CoachError("Unknown audio source.")
         if self.source == "system" and not self.device.get("loopback"):
             raise CoachError("ACES Ally captures system audio only. Choose your meeting's speaker/headphone output.")
-        if self.source == "practice_microphone" and self.device.get("loopback"):
-            raise CoachError("Practice recording requires a microphone, not system audio.")
+        if self.source in ("microphone", "practice_microphone") and self.device.get("loopback"):
+            raise CoachError("Microphone capture requires a microphone, not system audio.")
         if not self.config.deepgram_key.strip():
             raise CoachError("Paste your Deepgram API key first.")
         parser = Utterances()
@@ -241,27 +246,111 @@ class LiveSession:
                 receiver.join(timeout=2)
 
 
+class DualAudioSession:
+    """Simultaneous System Audio + Microphone capture (testing & live).
+
+    During a bounded test (duration != None), listens to both inputs concurrently:
+    speech detected on EITHER system audio OR microphone passes the test and approves both.
+    """
+
+    def __init__(self, config: ApiConfig, system_device: dict | None, mic_device: dict | None, emit, duration: float | None = None):
+        self.config = config
+        self.system_device = system_device
+        self.mic_device = mic_device
+        self.emit = emit
+        self.duration = duration
+        self.stop_event = threading.Event()
+        self.system_session: LiveSession | None = None
+        self.mic_session: LiveSession | None = None
+
+    def stop(self):
+        self.stop_event.set()
+        if self.system_session is not None:
+            self.system_session.stop()
+        if self.mic_session is not None:
+            self.mic_session.stop()
+
+    def run(self) -> str:
+        if self.system_device is None and self.mic_device is None:
+            raise CoachError("Select a system audio output or microphone first.")
+        if self.mic_device is None:
+            self.system_session = LiveSession(self.config, self.system_device, self.emit, duration=self.duration, source="system")
+            return self.system_session.run()
+        if self.system_device is None:
+            self.mic_session = LiveSession(self.config, self.mic_device, self.emit, duration=self.duration, source="microphone")
+            return self.mic_session.run()
+
+        results: dict[str, str] = {"system": "", "mic": ""}
+        errors: dict[str, Exception] = {}
+
+        def emit_sys(kind, value):
+            self.emit(kind, value)
+
+        def emit_mic(kind, value):
+            if kind in ("level", "interim", "final", "utterance"):
+                self.emit("mic_" + kind, value)
+
+        self.system_session = LiveSession(self.config, self.system_device, emit_sys, duration=self.duration, source="system")
+        self.mic_session = LiveSession(self.config, self.mic_device, emit_mic, duration=self.duration, source="microphone")
+
+        def run_one(key: str, sess: LiveSession):
+            try:
+                results[key] = sess.run()
+            except Exception as exc:
+                errors[key] = exc
+
+        t_sys = threading.Thread(target=run_one, args=("system", self.system_session), daemon=True, name="audio:system")
+        t_mic = threading.Thread(target=run_one, args=("mic", self.mic_session), daemon=True, name="audio:mic")
+        t_sys.start()
+        t_mic.start()
+        t_sys.join()
+        t_mic.join()
+
+        sys_text = results["system"].strip()
+        mic_text = results["mic"].strip()
+        if sys_text and mic_text:
+            return f"System: “{sys_text}” · Mic: “{mic_text}”"
+        if sys_text:
+            return f"System: “{sys_text}” (both system & mic approved)"
+        if mic_text:
+            return f"Mic: “{mic_text}” (both system & mic approved)"
+        # Neither input produced speech: surface auth/network error if both failed or one failed critically.
+        for key in ("system", "mic"):
+            if key in errors:
+                raise errors[key]
+        return ""
+
+
 class ContinuousSession:
-    """Reconnect live capture without invoking the optional preflight test."""
-    def __init__(self, config, device, emit):
+    """Reconnect live capture without invoking the optional preflight test.
+
+    Supports system-only capture (default) or simultaneous System + Microphone capture
+    when mic_device is provided.
+    """
+    def __init__(self, config, device, emit, mic_device=None):
         self.config, self.device, self.emit = config, device, emit
+        self.mic_device = mic_device
         self.stop_event = threading.Event()
         self.current = None
+        self.mic_current = None
 
     def stop(self):
         self.stop_event.set()
         if self.current is not None:
             self.current.stop()
+        if self.mic_current is not None:
+            self.mic_current.stop()
 
-    def run(self):
+    def _run_loop(self, device: dict, source: str, emit_fn, attr_name: str, report_status: bool):
         attempts = 0
         while not self.stop_event.is_set():
-            self.current = LiveSession(self.config, self.device, self.emit)
+            sess = LiveSession(self.config, device, emit_fn, source=source)
+            setattr(self, attr_name, sess)
             if self.stop_event.is_set():
                 break
             started = time.monotonic()
             try:
-                self.current.run()
+                sess.run()
             except Exception as exc:
                 if self.stop_event.is_set():
                     break
@@ -272,8 +361,40 @@ class ContinuousSession:
                 break
             attempts = 0 if time.monotonic() - started > 30 else attempts + 1
             delay = min(15, 2 ** min(attempts, 4))
-            self.emit("status", f"Audio interrupted · reconnecting in {delay}s (no test needed)")
-            self.emit("interim", "")
+            if report_status:
+                self.emit("status", f"Audio interrupted · reconnecting in {delay}s (no test needed)")
+                self.emit("interim", "")
             if self.stop_event.wait(delay):
                 break
+        return ""
+
+    def run(self):
+        if self.mic_device is None:
+            return self._run_loop(self.device, "system", self.emit, "current", report_status=True)
+        if self.device is None:
+            return self._run_loop(self.mic_device, "microphone", self.emit, "current", report_status=True)
+
+        # Dual simultaneous mode: run system audio on primary thread and microphone alongside it.
+        mic_errors: list[Exception] = []
+
+        def emit_mic(kind, value):
+            if kind in ("level", "interim", "final", "utterance"):
+                self.emit("mic_" + kind, value)
+
+        def mic_worker():
+            try:
+                self._run_loop(self.mic_device, "microphone", emit_mic, "mic_current", report_status=False)
+            except Exception as exc:
+                if not self.stop_event.is_set():
+                    mic_errors.append(exc)
+
+        mic_thread = threading.Thread(target=mic_worker, daemon=True, name="audio:mic-live")
+        mic_thread.start()
+        try:
+            self._run_loop(self.device, "system", self.emit, "current", report_status=True)
+        finally:
+            self.stop()
+            mic_thread.join(timeout=3)
+        if mic_errors and not self.stop_event.is_set():
+            raise mic_errors[0]
         return ""

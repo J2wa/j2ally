@@ -5,7 +5,7 @@ import re
 import threading
 import time
 
-from .core import CoachError, GOOGLE_BASE, PromptContext, checked_json, fast_generation_config
+from .core import CoachError, GOOGLE_BASE, PromptContext, checked_json, fast_generation_config, google_auth_headers
 
 FOCUSES = ("Behavioral", "Technical", "Mixed")
 DIFFICULTIES = ("Introductory", "Intermediate", "Advanced")
@@ -108,9 +108,15 @@ Return only the requested JSON, no prose. Scores are coaching estimates, not hir
 
 
 def request_json(config, task, reference, cancel, transport, clock=time.monotonic, seconds=REQUEST_SECONDS):
+    if hasattr(config, "is_openai") and config.is_openai():
+        from .openai_provider import generate_openai_json
+        return generate_openai_json(
+            config, PRACTICE_SYSTEM, task, reference, cancel, transport, clock=clock, seconds=seconds
+        )
     model = config.google_model.removeprefix("models/").strip()
-    if not config.google_key or not re.fullmatch(r"gemini-[A-Za-z0-9._-]+", model):
-        raise CoachError("Add a Google API key and a Gemini text model in API & audio.")
+    has_cred = config.has_ai_credential() if hasattr(config, "has_ai_credential") else bool(config.google_key)
+    if not has_cred or not re.fullmatch(r"gemini-[A-Za-z0-9._-]+", model):
+        raise CoachError("Add a Google API key (or sign in with Google/ChatGPT) and select a model in API & audio.")
     if cancel.is_set():
         raise CoachError("Practice request cancelled.")
     deadline = clock() + seconds
@@ -121,10 +127,16 @@ def request_json(config, task, reference, cancel, transport, clock=time.monotoni
     payload = {"systemInstruction": {"parts": [{"text": PRACTICE_SYSTEM}]},
                "contents": [{"role": "user", "parts": [{"text": task}, {"text": json.dumps(reference, ensure_ascii=False)}]}],
                "generationConfig": generation}
+    use_oauth = getattr(config, "provider", "gemini_api") == "gemini_oauth"
+    headers = google_auth_headers(
+        key="" if use_oauth else config.google_key,
+        auth_token=getattr(config, "auth_token", "") if use_oauth else "",
+        project_id=getattr(config, "google_project", "") if use_oauth else "",
+    )
     watchdog.start()
     try:
         with transport.post(f"{GOOGLE_BASE}/models/{model}:generateContent",
-                            headers={"x-goog-api-key": config.google_key}, json=payload,
+                            headers=headers, json=payload,
                             stream=True, timeout=(5, 15)) as response:
             cancel.bind(response)
             raw = bytearray()

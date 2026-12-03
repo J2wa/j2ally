@@ -5,24 +5,101 @@ from ctypes import wintypes
 import sys
 
 
+WDA_NONE = 0x00000000
+WDA_MONITOR = 0x00000001
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
+
+GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_LAYERED = 0x00080000
+WS_EX_APPWINDOW = 0x00040000
+SWP_NOMOVE = 0x0002
+SWP_NOSIZE = 0x0001
+SWP_NOZORDER = 0x0004
+SWP_FRAMECHANGED = 0x0020
+
+
 def set_capture_protection(window_id: int, enabled: bool) -> tuple[bool, str]:
     if sys.platform != "win32":
         return False, "Capture protection is available on Windows only."
-    if sys.getwindowsversion().build < 19041:
-        return False, "Capture exclusion requires Windows 10 version 2004 or Windows 11."
+    build = sys.getwindowsversion().build
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
     user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
     user32.GetWindowDisplayAffinity.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     user32.GetWindowDisplayAffinity.restype = wintypes.BOOL
-    target = 0x11 if enabled else 0
-    if not user32.SetWindowDisplayAffinity(window_id, target):
-        return False, f"Windows could not set capture protection (error {ctypes.get_last_error()})."
-    actual = wintypes.DWORD()
-    if not user32.GetWindowDisplayAffinity(window_id, ctypes.byref(actual)) or actual.value != target:
-        return False, "Windows could not verify capture protection."
-    return True, ("Capture exclusion requested · verify in your meeting app" if enabled
-                  else "Capture protection is off")
+    if not enabled:
+        if not user32.SetWindowDisplayAffinity(window_id, WDA_NONE):
+            return False, f"Windows could not disable capture protection (error {ctypes.get_last_error()})."
+        actual = wintypes.DWORD()
+        if not user32.GetWindowDisplayAffinity(window_id, ctypes.byref(actual)) or actual.value != WDA_NONE:
+            return False, "Windows could not verify capture protection."
+        return True, "Capture protection is off"
+    # Try strongest WDA_EXCLUDEFROMCAPTURE (Win10 2004+) first, then fall back to WDA_MONITOR.
+    targets = [(WDA_EXCLUDEFROMCAPTURE, "Capture exclusion active (WDA_EXCLUDEFROMCAPTURE) · verify in your meeting app")]
+    if build < 19041:
+        targets = [(WDA_MONITOR, "Standard capture exclusion active (WDA_MONITOR · update to Win10 2004+ for full exclusion)")]
+    else:
+        targets.append((WDA_MONITOR, "Standard capture exclusion active (WDA_MONITOR fallback) · verify in your meeting app"))
+    last_error = 0
+    for target, label_text in targets:
+        if user32.SetWindowDisplayAffinity(window_id, target):
+            actual = wintypes.DWORD()
+            if user32.GetWindowDisplayAffinity(window_id, ctypes.byref(actual)) and actual.value == target:
+                return True, label_text
+        last_error = ctypes.get_last_error()
+    if build < 19041:
+        return False, "Capture exclusion requires Windows 10 version 2004 or Windows 11."
+    return False, f"Windows could not set capture protection (error {last_error})."
+
+
+def _set_ex_style_bits(window_id: int, add_bits: int = 0, remove_bits: int = 0) -> bool:
+    if sys.platform != "win32":
+        return False
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+    set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+    get_long.argtypes = [wintypes.HWND, ctypes.c_int]
+    get_long.restype = ctypes.c_ssize_t
+    set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+    set_long.restype = ctypes.c_ssize_t
+    current = int(get_long(window_id, GWL_EXSTYLE))
+    updated = (current | add_bits) & ~remove_bits
+    set_long(window_id, GWL_EXSTYLE, updated)
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    user32.SetWindowPos(window_id, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED)
+    return True
+
+
+def set_click_through(window_id: int, enabled: bool) -> tuple[bool, str]:
+    """Enable or disable mouse click-through (Ghost mode) on Windows."""
+    if sys.platform != "win32":
+        return False, "Click-through Ghost mode uses Windows extended styles on Windows."
+    try:
+        if enabled:
+            _set_ex_style_bits(window_id, add_bits=WS_EX_LAYERED | WS_EX_TRANSPARENT)
+            return True, "Ghost click-through ON · press Ctrl+Alt+M or Ctrl+B to interact"
+        _set_ex_style_bits(window_id, remove_bits=WS_EX_TRANSPARENT)
+        return True, "Interactive mode"
+    except Exception:
+        return False, "Could not update click-through mode."
+
+
+def set_taskbar_hidden(window_id: int, hidden: bool) -> bool:
+    """Hide or show the floating overlay window in the Windows taskbar and Alt-Tab switcher."""
+    if sys.platform != "win32":
+        return False
+    try:
+        if hidden:
+            return _set_ex_style_bits(window_id, add_bits=WS_EX_TOOLWINDOW, remove_bits=WS_EX_APPWINDOW)
+        return _set_ex_style_bits(window_id, add_bits=WS_EX_APPWINDOW, remove_bits=WS_EX_TOOLWINDOW)
+    except Exception:
+        return False
 
 
 class _Blob(ctypes.Structure):

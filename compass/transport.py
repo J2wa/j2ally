@@ -45,15 +45,16 @@ class GeminiTransport:
         self.last_used = self.clock()
         return self.session.get(*args, **kwargs)
 
-    def prewarm(self):
+    def prewarm(self, provider: str = "gemini_api"):
         with self.lock:
             if self.warming or self.clock() - self.last_used < 45:
                 return
             self.warming = True
+        url = "https://api.openai.com/" if provider in ("chatgpt_subscription", "openai_api") else "https://generativelanguage.googleapis.com/"
         def work():
             try:
                 # An unauthenticated, non-generation request establishes DNS/TCP/TLS.
-                with self.session.get("https://generativelanguage.googleapis.com/", timeout=(3, 3)) as response:
+                with self.session.get(url, timeout=(3, 3)) as response:
                     _ = response.content  # consume body so urllib3 can return connection to pool
                 self.last_used = self.clock()
             except requests.RequestException:
@@ -62,4 +63,4 @@ class GeminiTransport:
                 with self.lock:
                     self.last_used = self.clock()
                     self.warming = False
-        threading.Thread(target=work, daemon=True, name="gemini-warmup").start()
+        threading.Thread(target=work, daemon=True, name="provider-warmup").start()

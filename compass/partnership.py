@@ -238,6 +238,13 @@ def build_tactical_prompt(kind: str, latest_turn: str = "") -> tuple[str, str]:
     raise CoachError(f"Unknown tactical action: {kind}")
 
 
+def _stream_for_config(config):
+    if hasattr(config, "is_openai") and config.is_openai():
+        from .openai_provider import stream_openai
+        return stream_openai
+    return stream_google
+
+
 def generate_partnership_brief(
     config,
     ctx: PartnershipContext,
@@ -258,7 +265,7 @@ def generate_partnership_brief(
             ensure_ascii=False,
         ),
     ]
-    return stream_google(
+    return _stream_for_config(config)(
         config,
         payload,
         on_text,
@@ -296,7 +303,7 @@ def generate_meeting_followup(
             ensure_ascii=False,
         ),
     ]
-    return stream_google(
+    return _stream_for_config(config)(
         config,
         payload,
         on_text,
