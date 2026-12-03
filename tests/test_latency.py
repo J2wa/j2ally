@@ -49,6 +49,7 @@ def test_speculation_kept_or_restarted():
     assert not gate.speculate('How do you test software?', 400, 'Fast')
     assert gate.final('How do you test software') == 'keep'
     assert gate.final('How do you test software') == 'duplicate'
+    assert gate.final('What is your biggest project?') == 'start'
     gate = TurnGate()
     gate.speculate('How do you test software?', 300, 'Fast')
     assert gate.final('How do you test software when there are no specifications?') == 'restart'

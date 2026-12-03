@@ -639,7 +639,7 @@ class MainWindow(QMainWindow):
         page.addLayout(mode_row)
 
         controls = QHBoxLayout()
-        self.start_btn = button("Test + start coach", self.start_session, True)
+        self.start_btn = button("Start coach", self.start_session, True)
         self.stop_btn = button("Stop listening", self.stop_session)
         self.stop_btn.setObjectName("danger")
         self.stop_btn.setEnabled(False)
@@ -656,6 +656,7 @@ class MainWindow(QMainWindow):
         page.addLayout(controls)
         self.responsive_rows.append(controls)
         self.consent = QCheckBox("I have permission to transcribe this conversation and use live meeting/interview assistance.")
+        self.consent.setChecked(True)
         self.consent.toggled.connect(self.update_ready)
         page.addWidget(self.consent)
 
@@ -1630,10 +1631,18 @@ class MainWindow(QMainWindow):
         if self.session_mode == "partnership":
             return hasattr(self, "partnership") and self.partnership.has_valid_context()
         return (
-            bool(self.resume.toPlainText().strip() and self.job.toPlainText().strip())
-            and len(self.resume.toPlainText()) <= MAX_CONTEXT
+            len(self.resume.toPlainText()) <= MAX_CONTEXT
             and len(self.job.toPlainText()) <= MAX_CONTEXT
         )
+
+    def _interview_prompt_inputs(self) -> tuple[str, str]:
+        resume = self.resume.toPlainText()
+        job = self.job.toPlainText()
+        if not resume.strip():
+            resume = "Not provided. Answer directly based on the interview question and live conversation transcript without inventing personal employers, metrics, or credentials."
+        if not job.strip():
+            job = "Not provided (general interview role)."
+        return resume, job
 
     def active_mic_device(self) -> dict | None:
         if not hasattr(self, "mic_devices") or not hasattr(self, "dual_audio"):
@@ -1649,15 +1658,17 @@ class MainWindow(QMainWindow):
         device = self.devices.currentData()
         mic = self.active_mic_device()
         context = self._active_context_ready()
-        tests = self.coach_started or self.preflight.is_audio_approved(config, device, mic)
         ai_ready = bool(config.has_ai_credential() and config.google_model)
-        source_ready = bool(((device and device.get("loopback")) or (mic and not mic.get("loopback"))) and config.deepgram_key)
+        has_device = bool((device and device.get("loopback")) or (mic and not mic.get("loopback")))
+        has_deepgram = bool(config.deepgram_key.strip())
+        source_ready = has_device and has_deepgram
         audio_busy = bool(self.session or self.test_session or "devices" in self.busy)
         testing = "google_test" in self.busy or "audio_test" in self.busy or "oauth" in self.busy
         practice_active = hasattr(self, "practice") and (self.practice.active or self.practice.microphone is not None)
         partnership_busy = hasattr(self, "partnership") and self.partnership.busy
-        self.start_btn.setEnabled(not practice_active and source_ready and ai_ready and context and self.consent.isChecked() and not audio_busy and not testing and not self.capturing)
-        self.start_btn.setText("Start coach" if tests else "Test + start coach")
+        can_start = not practice_active and source_ready and ai_ready and context and self.consent.isChecked() and not audio_busy and not testing and not self.capturing
+        self.start_btn.setEnabled(can_start)
+        self.start_btn.setText("Start coach")
         can_ask = not practice_active and context and ai_ready and "answer" not in self.busy and not self.capturing
         self.ask_btn.setEnabled(can_ask)
         self.screenshot_btn.setEnabled(can_ask)
@@ -1703,19 +1714,27 @@ class MainWindow(QMainWindow):
         self._update_auth_badges()
         for source, clone in getattr(self, "coaching_clones", []):
             clone.setEnabled(source.isEnabled())
+        missing = []
+        if not ai_ready:
+            missing.append("AI sign-in / key")
+        if not has_deepgram:
+            missing.append("Deepgram key")
+        if not has_device:
+            missing.append("audio device")
+        if not context:
+            missing.append("company + partner brief" if self.session_mode == "partnership" else "shorter resume/job")
+        if not self.consent.isChecked():
+            missing.append("permission checkbox")
         if self.session:
             self.readiness.setText("●  SESSION ACTIVE")
-        elif tests and context and ai_ready:
+            self.start_btn.setToolTip("Interview session is currently listening.")
+        elif not missing:
             self.readiness.setText("✓  READY · PARTNERSHIP" if self.session_mode == "partnership" else "✓  READY TO COACH")
+            self.start_btn.setToolTip("Start listening now and automatically answer each question as it arrives.")
         else:
-            missing = []
-            if not ai_ready:
-                missing.append("AI sign-in / key")
-            if not tests:
-                missing.append("audio check")
-            if not context:
-                missing.append("company + partner brief" if self.session_mode == "partnership" else "resume + job")
-            self.readiness.setText("Needs " + " & ".join(missing))
+            summary = "Needs " + " & ".join(missing)
+            self.readiness.setText(summary)
+            self.start_btn.setToolTip(summary)
 
     def google_changed(self, *_):
         self.preflight.google = None
@@ -2165,9 +2184,6 @@ class MainWindow(QMainWindow):
         config = self.config()
         device = self.devices.currentData()
         mic = self.active_mic_device()
-        if not self.coach_started and not self.preflight.is_audio_approved(config, device, mic):
-            self.test_audio(start_after=True)
-            return
         self.pending_auto = ""
         self.pending_utterance = ""
         self.stopping = False
@@ -2175,8 +2191,9 @@ class MainWindow(QMainWindow):
         if self.session_mode == "partnership":
             self.partnership.context().validate()
         else:
-            self.prompt_context = PromptContext(self.resume.toPlainText(), self.job.toPlainText())
-            self.prompt_signature = (self.resume.toPlainText(), self.job.toPlainText())
+            signature = self._interview_prompt_inputs()
+            self.prompt_context = PromptContext(*signature)
+            self.prompt_signature = signature
         self.gate = TurnGate()
         self.audio_stamps = {}
         self.mic_level_value = 0
@@ -2250,8 +2267,6 @@ class MainWindow(QMainWindow):
             self.pending_auto = ""
             if self.speculative and not self.confirmed:
                 self.cancel_answer()
-            if self.speculative and not self.confirmed:
-                self.cancel_answer()
 
     def generate(self, question, screenshot=None, speculative=False, automatic=False):
         if "answer" in self.busy:
@@ -2264,7 +2279,7 @@ class MainWindow(QMainWindow):
                 prompt = ctx.build(question, "\n".join(self.transcript), self.style.currentText(),
                                    self.answer_language.currentText(), self.speed.currentText())
             else:
-                signature = (self.resume.toPlainText(), self.job.toPlainText())
+                signature = self._interview_prompt_inputs()
                 if signature != self.prompt_signature:
                     self.prompt_context = PromptContext(*signature)
                     self.prompt_signature = signature

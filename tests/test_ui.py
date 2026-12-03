@@ -122,6 +122,10 @@ def test_exhausted_partial_draft_marked_incomplete_in_ui(window, app, monkeypatc
 
 def test_context_consent_and_single_audio_check(window, app, monkeypatch):
     seed(window)
+    assert window.consent.isChecked()
+    assert window.start_btn.isEnabled()
+    assert window.start_btn.text() == "Start coach"
+    window.consent.setChecked(False)
     assert not window.start_btn.isEnabled()
     def answer(_config, _prompt, on_text, *_):
         on_text("Ready")
@@ -141,7 +145,7 @@ def test_context_consent_and_single_audio_check(window, app, monkeypatch):
     assert window.start_btn.isEnabled()
     window.audio_language.setCurrentText("multi")
     assert window.start_btn.isEnabled()
-    assert window.start_btn.text() == "Test + start coach"
+    assert window.start_btn.text() == "Start coach"
     assert window.preflight.audio is None
 
 
@@ -152,7 +156,8 @@ def test_no_speech_does_not_pass_preflight(window, app, monkeypatch):
     pump(app, lambda: "audio_test" not in window.busy)
     assert window.preflight.audio is None
     assert "No speech recognized" in window.audio_status.text()
-    assert not window.start_btn.isEnabled()
+    # Optional audio test failure does not lock out starting the live coach session.
+    assert window.start_btn.isEnabled()
 
 
 def test_google_stale_success_ignored(window):
@@ -278,23 +283,64 @@ def test_stop_does_not_start_another_auto_answer_from_flushed_audio(window):
 
 def test_one_audio_test_then_reuse_for_start_stop(window, app, monkeypatch):
     seed(window)
-    window.consent.setChecked(True)
     calls = []
     def run(session):
         calls.append(session.duration)
-        if session.duration is not None:
-            return 'An interview question'
         session.stop_event.wait(2)
         return ''
     monkeypatch.setattr('compass.ui.LiveSession.run', run)
     assert window.preflight.google is None  # no mandatory separate Google test
+    assert window.preflight.audio is None   # no mandatory preflight audio test
     window.start_session()
-    pump(app, lambda: window.session is not None)
-    assert calls == [4, None]
+    pump(app, lambda: window.session is not None and calls == [None])
+    assert calls == [None]
     window.stop_session()
     pump(app, lambda: window.session is None)
     window.start_session()
-    pump(app, lambda: calls == [4, None, None])
+    pump(app, lambda: calls == [None, None])
+    window.stop_session()
+    pump(app, lambda: window.session is None)
+
+
+def test_start_interview_directly_without_context_or_test_and_auto_answers(window, app, monkeypatch):
+    window.google_key.setText("g-key")
+    window.deepgram_key.setText("d-key")
+    window.on_done("devices", [DEVICE.copy()])
+    # No resume, no job description, no audio test run — Start coach is enabled immediately.
+    assert window.resume.toPlainText() == ""
+    assert window.job.toPlainText() == ""
+    assert window.start_btn.isEnabled()
+    assert window.start_btn.text() == "Start coach"
+    assert window.auto.isChecked()
+
+    answered = []
+    def fake_stream(_config, prompt, on_text, *_args, **_kwargs):
+        q = json.loads(prompt[1])["latest_question"]
+        reply = f"Answer for: {q}"
+        on_text(reply)
+        answered.append(q)
+        return reply
+
+    def fake_run(session):
+        session.emit("status", "Listening · Speakers (loopback)")
+        session.stop_event.wait(4)
+        return ""
+
+    monkeypatch.setattr("compass.ui.stream_google", fake_stream)
+    monkeypatch.setattr("compass.ui.LiveSession.run", fake_run)
+
+    window.start_session()
+    pump(app, lambda: window.session is not None)
+    # First arriving question auto-answers without any prior audio test.
+    window.on_event("utterance", "Tell me about your debugging workflow?")
+    pump(app, lambda: len(answered) == 1)
+    # Second distinct question arriving even without SpeechStarted also auto-answers.
+    window.on_event("utterance", "How do you handle tight production deadlines?")
+    pump(app, lambda: len(answered) == 2)
+    assert answered == [
+        "Tell me about your debugging workflow?",
+        "How do you handle tight production deadlines?",
+    ]
     window.stop_session()
     pump(app, lambda: window.session is None)
 

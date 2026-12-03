@@ -39,7 +39,9 @@ def test_practice_full_typed_flow_and_summary(window, app, monkeypatch):
     assert page.session.state == 'summary'
     assert 'Average score: 4.00/5' in page.feedback.toPlainText()
     assert 'Weakest question types:' in page.feedback.toPlainText()
-    assert window.start_btn.isEnabled() is False  # consent still unchecked
+    assert window.start_btn.isEnabled() is True
+    window.consent.setChecked(False)
+    assert window.start_btn.isEnabled() is False
     window.save_settings()
     saved = window.config_path.read_text()
     assert 'Python checks' not in saved and RESUME not in saved

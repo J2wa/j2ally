@@ -53,6 +53,7 @@ class TurnGate:
         self.sent = ""
         self.finalized = False
         self.suppressed = False
+        self.last_final = ""
 
     def speculate(self, text, silence_ms, speed, detector=is_question):
         if self.sent or self.finalized or self.suppressed or speed == "Careful":
@@ -65,10 +66,17 @@ class TurnGate:
     def final(self, text):
         if self.suppressed:
             self.finalized = True
+            self.last_final = text
             return "skip"
         if self.finalized:
-            return "duplicate"
+            if words(text) == words(self.last_final):
+                return "duplicate"
+            # A distinct new utterance arrived without an intervening SpeechStarted event.
+            self.sent = ""
+            self.last_final = text
+            return "start"
         self.finalized = True
+        self.last_final = text
         if not self.sent:
             return "start"
         return "restart" if materially_differs(self.sent, text) else "keep"
