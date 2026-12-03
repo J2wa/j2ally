@@ -15,17 +15,51 @@ def unfinished(text):
     return not tokens or tokens[-1] in {"and", "or", "but", "because", "if", "when", "so", "with", "to", "the", "a", "of", "for", "that", "which"} or text.rstrip().endswith((",", ":", "—"))
 
 
+_SMALLTALK_ONLY = re.compile(
+    r"^(?:thanks|thank you|hello|hi everyone|good morning|good afternoon|good evening|"
+    r"how are you|how is your day|can you hear me|can you see my screen|are you there|"
+    r"is my (?:mic|microphone|audio)|do you hear me)\b"
+)
+
+_LEAD_INS = (
+    r"(?:(?:so|okay|ok|alright|all right|right|well|great|awesome|nice|cool|sure|yeah|yes|"
+    r"um|uh|now|next|first|second|third|also|and|but|got it|makes sense|interesting|"
+    r"thanks|thank you|for sure|perfect|wonderful) )+"
+)
+
+_QUESTION_START = re.compile(
+    r"^(?:" + _LEAD_INS + r")?"
+    r"(?:what|what's|why|how|when|where|who|which|can you|could you|would you|do you|did you|"
+    r"have you|are you|will you|tell me|describe|explain|walk me|talk me through|talk to me about|"
+    r"give me|share|let's talk about|let's discuss|let us talk about|let us discuss|"
+    r"i'd like to hear|i'd love to hear|i'd like to know|i'd love to know|"
+    r"i want to know|i want to hear|can we talk about|suppose|imagine|how would you)\b"
+)
+
+_QUESTION_CLAUSE = re.compile(
+    r"\b(?:tell me about|tell me more|walk me through|talk me through|talk to me about|"
+    r"give me an example|share an example|describe a time|explain how|explain why|"
+    r"can you (?:tell|explain|describe|walk|share|give|elaborate|clarify)|"
+    r"could you (?:tell|explain|describe|walk|share|give|elaborate|clarify)|"
+    r"would you (?:say|handle|approach|design|build|solve|describe|explain)|"
+    r"what (?:is|are|was|were|would|did|do|made|makes|kind of|type of)|"
+    r"how (?:do|did|would|have|can|could) you|"
+    r"why (?:do|did|would|are) you|"
+    r"have you ever|let's talk about|i'd (?:like|love) to (?:hear|know|ask))\b"
+)
+
+
 def is_question(text):
     tokens = words(text)
     if len(tokens) < 3 or unfinished(text):
         return False
     normalized = " ".join(tokens)
-    if normalized.startswith(("thanks", "thank you", "hello", "hi everyone", "good morning", "good afternoon")):
-        return False
-    if re.match(r"^(?:how are you|how is your day|can you hear me|can you see my screen|are you there|is my (?:mic|microphone|audio)|do you hear me)\b", normalized):
-        return False
-    return text.rstrip().endswith("?") or bool(re.match(
-        r"^(?:(?:so|okay|ok) )?(?:what|why|how|when|where|who|which|can you|could you|would you|do you|did you|have you|are you|will you|tell me|describe|explain|walk me|give me)\b", normalized))
+    has_qmark = text.rstrip().endswith("?")
+    # Reject pure greetings or mic/audio checks (unless followed by a real interview prompt clause).
+    if _SMALLTALK_ONLY.match(normalized):
+        if not _QUESTION_CLAUSE.search(normalized):
+            return False
+    return has_qmark or bool(_QUESTION_START.match(normalized)) or bool(_QUESTION_CLAUSE.search(normalized))
 
 
 def adaptive_wait(text, speed="Fast"):
@@ -65,9 +99,18 @@ class TurnGate:
 
     def final(self, text):
         if self.suppressed:
-            self.finalized = True
+            same_turn = (self.sent and words(text) == words(self.sent)) or (
+                self.last_final and words(text) == words(self.last_final)
+            )
+            if same_turn or not self.finalized:
+                self.finalized = True
+                self.last_final = text
+                return "skip"
+            # New distinct question arrived after an earlier failed turn; resume auto-answering.
+            self.suppressed = False
+            self.sent = ""
             self.last_final = text
-            return "skip"
+            return "start"
         if self.finalized:
             if words(text) == words(self.last_final):
                 return "duplicate"

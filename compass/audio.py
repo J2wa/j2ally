@@ -372,11 +372,16 @@ class LiveSession:
         receiver = None
 
         def receive():
+            last_text_at = 0.0
             try:
                 while not finished.is_set():
                     try:
                         message = self.ws.recv()
                     except websocket.WebSocketTimeoutException:
+                        if parser.pending and last_text_at and (time.monotonic() - last_text_at) >= 1.5:
+                            flushed = parser.flush()
+                            if flushed:
+                                self.emit("utterance", flushed)
                         continue
                     if not message:
                         if not closing.is_set():
@@ -391,6 +396,8 @@ class LiveSession:
                     if event.get("type") == "SpeechStarted":
                         self.emit("speaking", "")
                     final, interim, utterance = parser.accept(event)
+                    if final or interim:
+                        last_text_at = time.monotonic()
                     if interim:
                         self.emit("hypothesis", " ".join(parser.pending + [interim]))
                     if final:

@@ -42,6 +42,17 @@ def test_statements_not_questions(text):
     assert not is_question(text)
 
 
+@pytest.mark.parametrize('text', [
+    'Great, tell me about your last project.',
+    'Thanks for sharing. What was the hardest bug you fixed?',
+    'Awesome, can you walk me through your system architecture',
+    "Let's talk about your experience with React and TypeScript.",
+    "I'd love to hear about a time you handled a tough deadline.",
+])
+def test_conversational_interviewer_prompts_detected_as_questions(text):
+    assert is_question(text)
+
+
 def test_speculation_kept_or_restarted():
     gate = TurnGate()
     assert not gate.speculate('How do you test software?', 250, 'Fast')
@@ -50,6 +61,10 @@ def test_speculation_kept_or_restarted():
     assert gate.final('How do you test software') == 'keep'
     assert gate.final('How do you test software') == 'duplicate'
     assert gate.final('What is your biggest project?') == 'start'
+    gate = TurnGate()
+    gate.suppressed = True
+    assert gate.final('First question?') == 'skip'
+    assert gate.final('Second brand new question?') == 'start'
     gate = TurnGate()
     gate.speculate('How do you test software?', 300, 'Fast')
     assert gate.final('How do you test software when there are no specifications?') == 'restart'

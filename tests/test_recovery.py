@@ -232,3 +232,58 @@ def test_relax_does_not_rewrite_reference_style_or_question():
     simple = relaxed_prompt(prompt)
     assert simple[0] is prompt[0]
     assert json.loads(simple[1])["latest_question"] == json.loads(prompt[1])["latest_question"]
+
+
+def test_cross_provider_fallback_gemini_to_chatgpt_on_quota_or_auth_error():
+    gemini_cfg = ApiConfig("g-key", "gemini-2.5-flash-lite", "d", provider="gemini_api")
+    chatgpt_cfg = ApiConfig("", "gpt-4.1-mini", "d", provider="chatgpt_subscription", auth_token="cg-token")
+    calls = []
+
+    def resolver(cfg):
+        def run(c, prompt, on_text, cancel, **kwargs):
+            calls.append((c.provider, c.google_model))
+            if c.provider == "gemini_api":
+                raise GenerationError("Google AI: HTTP 401.", "http_401", False)
+            on_text("Answered via ChatGPT fallback.")
+            return "Answered via ChatGPT fallback."
+        return run
+
+    attempts = []
+    result = stream_with_fallback(
+        gemini_cfg,
+        "Tell me about yourself?",
+        lambda _: None,
+        fallback_configs=(chatgpt_cfg,),
+        stream_resolver=resolver,
+        attempts=attempts,
+    )
+    assert result == "Answered via ChatGPT fallback."
+    assert calls == [("gemini_api", "gemini-2.5-flash-lite"), ("chatgpt_subscription", "gpt-4.1-mini")]
+    assert attempts[0]["provider"] == "Gemini" and attempts[0]["outcome"] == "failed"
+    assert attempts[1]["provider"] == "ChatGPT" and attempts[1]["outcome"] == "complete"
+
+
+def test_cross_provider_fallback_chatgpt_to_gemini():
+    chatgpt_cfg = ApiConfig("sk-openai", "gpt-4.1-mini", "d", provider="openai_api")
+    gemini_cfg = ApiConfig("g-key", "gemini-2.5-flash-lite", "d", provider="gemini_api")
+    calls = []
+
+    def resolver(cfg):
+        def run(c, prompt, on_text, cancel, **kwargs):
+            calls.append((c.provider, c.google_model))
+            if c.is_openai():
+                raise GenerationError("OpenAI: HTTP 429.", "http_429", True)
+            on_text("Answered via Gemini fallback.")
+            return "Answered via Gemini fallback."
+        return run
+
+    result = stream_with_fallback(
+        chatgpt_cfg,
+        "How do you debug production issues?",
+        lambda _: None,
+        fallback_configs=(gemini_cfg,),
+        stream_resolver=resolver,
+    )
+    assert result == "Answered via Gemini fallback."
+    assert calls == [("openai_api", "gpt-4.1-mini"), ("gemini_api", "gemini-2.5-flash-lite")]
+

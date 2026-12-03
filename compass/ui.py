@@ -182,6 +182,13 @@ class MainWindow(QMainWindow):
         self.host_id = new_host_id()
         self.chatgpt_session: AuthSession | None = None
         self.google_oauth_session: AuthSession | None = None
+        self._provider_models: dict[str, str] = {
+            "gemini_api": "gemini-2.5-flash-lite",
+            "gemini_oauth": "gemini-2.5-flash-lite",
+            "chatgpt_subscription": "gpt-4.1-mini",
+            "openai_api": "gpt-4.1-mini",
+        }
+        self._last_system_speech_at = 0.0
         self.answer_epoch = 0
         self.closed = False
         self.shell_mode = "Standard"
@@ -384,8 +391,8 @@ class MainWindow(QMainWindow):
         self.setup_loading = AcesLoadingBadge("Connecting…")
         page.addWidget(self.setup_loading, alignment=Qt.AlignmentFlag.AlignLeft)
         google, layout = card(
-            "AI provider & Subscription Mode",
-            "Choose an API key or sign in with your ChatGPT Plus / Pro subscription or Google account using official OAuth 2.0 + PKCE.",
+            "AI provider & Dual Fallback (Gemini + ChatGPT)",
+            "Configure one or BOTH Gemini and ChatGPT/OpenAI — all saved credentials stay active simultaneously so ACES Ally automatically falls back to the other provider if one fails or hits a rate limit.",
         )
         self.provider_mode = QComboBox()
         self.provider_mode.addItem("Gemini API Key (Google AI Studio)", "gemini_api")
@@ -393,8 +400,21 @@ class MainWindow(QMainWindow):
         self.provider_mode.addItem("Gemini Account Sign-In (Google OAuth 2.0)", "gemini_oauth")
         self.provider_mode.addItem("OpenAI API Key", "openai_api")
         mode_form = QFormLayout()
-        mode_form.addRow("Sign-in mode", self.provider_mode)
+        mode_form.addRow("Primary provider", self.provider_mode)
         layout.addLayout(mode_form)
+
+        quick_ai = QHBoxLayout()
+        quick_ai.addWidget(label("Quick configure:", "muted"))
+        self.quick_gemini_btn = button("Gemini API", lambda: self.set_provider_mode("gemini_api"))
+        self.quick_chatgpt_btn = button("ChatGPT Sign-In", lambda: self.set_provider_mode("chatgpt_subscription"))
+        self.quick_openai_btn = button("OpenAI API", lambda: self.set_provider_mode("openai_api"))
+        for b in (self.quick_gemini_btn, self.quick_chatgpt_btn, self.quick_openai_btn):
+            b.setObjectName("chip")
+            quick_ai.addWidget(b)
+        quick_ai.addStretch()
+        layout.addLayout(quick_ai)
+        self.dual_ai_status = label("Configure both Gemini and ChatGPT/OpenAI (switch tabs above — both stay connected) for automatic cross-provider fallback.", "muted")
+        layout.addWidget(self.dual_ai_status)
 
         self.provider_stack = QStackedWidget()
 
@@ -1286,6 +1306,19 @@ class MainWindow(QMainWindow):
                 w.setSizePolicy(QSizePolicy.Policy.Expanding, policy)
         self.provider_stack.adjustSize()
 
+    def _remember_provider_model(self, provider: str | None = None, model: str | None = None):
+        mode = provider or self.current_provider()
+        chosen = (model if model is not None else (self.google_model.currentText() if hasattr(self, "google_model") else "")).strip()
+        if not chosen:
+            return
+        is_gemini_model = chosen.startswith(("gemini-", "models/gemini-"))
+        if mode in ("chatgpt_subscription", "openai_api"):
+            if not is_gemini_model:
+                self._provider_models[mode] = chosen
+        else:
+            if is_gemini_model:
+                self._provider_models[mode] = chosen
+
     def provider_changed(self, *_):
         if not hasattr(self, "provider_stack"):
             return
@@ -1297,12 +1330,12 @@ class MainWindow(QMainWindow):
             if mode in ("chatgpt_subscription", "openai_api"):
                 if not current_model or current_model.startswith(("gemini-", "models/gemini-")):
                     self.google_model.blockSignals(True)
-                    self.google_model.setCurrentText("gpt-4.1-mini")
+                    self.google_model.setCurrentText(self._provider_models.get(mode, "gpt-4.1-mini"))
                     self.google_model.blockSignals(False)
             else:
                 if not current_model or not current_model.startswith(("gemini-", "models/gemini-")):
                     self.google_model.blockSignals(True)
-                    self.google_model.setCurrentText("gemini-2.5-flash-lite")
+                    self.google_model.setCurrentText(self._provider_models.get(mode, "gemini-2.5-flash-lite"))
                     self.google_model.blockSignals(False)
         self.preflight.google = None
         if hasattr(self, "google_status"):
@@ -1339,6 +1372,28 @@ class MainWindow(QMainWindow):
                 not self.session and not oauth_busy and bool(self.google_oauth_client_id.text().strip())
             )
             self.google_import_secret_btn.setEnabled(not self.session and not oauth_busy)
+        if hasattr(self, "dual_ai_status"):
+            primary = self.config()
+            fallbacks = self.fallback_configs(primary)
+            if primary.has_ai_credential() and fallbacks:
+                backup_names = ", ".join(self.provider_label(c.provider) for c in fallbacks)
+                self.dual_ai_status.setText(
+                    f"✓ Dual AI fallback active · Primary: {self.provider_label(primary.provider)} → Backup: {backup_names}"
+                )
+            elif primary.has_ai_credential():
+                other = "Gemini" if primary.is_openai() else "ChatGPT / OpenAI"
+                self.dual_ai_status.setText(
+                    f"Active: {self.provider_label(primary.provider)} · Also configure {other} above for automatic cross-provider fallback."
+                )
+            elif fallbacks:
+                ready_names = ", ".join(self.provider_label(c.provider) for c in fallbacks)
+                self.dual_ai_status.setText(
+                    f"✓ Ready via {ready_names} · Add {self.provider_label(primary.provider)} too for dual fallback."
+                )
+            else:
+                self.dual_ai_status.setText(
+                    "Configure Gemini, ChatGPT/OpenAI, or BOTH (switch tabs above — all credentials stay saved) for automatic cross-provider fallback."
+                )
 
     def sign_in_chatgpt(self):
         if "oauth" in self.busy or self.session:
@@ -1470,8 +1525,7 @@ class MainWindow(QMainWindow):
                     return _replace(config, auth_token=session.access_token)
         return config
 
-    def config(self):
-        provider = self.current_provider()
+    def _config_for_provider(self, provider: str, model: str | None = None) -> ApiConfig:
         google_key = ""
         auth_token = ""
         google_project = ""
@@ -1486,9 +1540,17 @@ class MainWindow(QMainWindow):
             google_project = self.google_oauth_project_id.text().strip() or (
                 self.google_oauth_session.project_id if self.google_oauth_session else ""
             )
+        if model is None:
+            if provider == self.current_provider():
+                chosen_model = self.google_model.currentText().strip()
+            else:
+                default_model = "gpt-4.1-mini" if provider in ("chatgpt_subscription", "openai_api") else "gemini-2.5-flash-lite"
+                chosen_model = self._provider_models.get(provider, default_model)
+        else:
+            chosen_model = model.strip()
         return ApiConfig(
             google_key,
-            self.google_model.currentText().strip(),
+            chosen_model,
             self.deepgram_key.text().strip(),
             self.deepgram_model.text().strip(),
             self.audio_language.currentText().strip(),
@@ -1497,6 +1559,25 @@ class MainWindow(QMainWindow):
             auth_token=auth_token,
             google_project=google_project,
         )
+
+    def config(self):
+        return self._config_for_provider(self.current_provider())
+
+    def fallback_configs(self, primary: ApiConfig | None = None) -> list[ApiConfig]:
+        """Return ready alternate provider configs, prioritizing Gemini <-> ChatGPT cross-provider fallback."""
+        base = primary or self.config()
+        if base.is_openai():
+            order = ("gemini_api", "gemini_oauth", "chatgpt_subscription", "openai_api")
+        else:
+            order = ("chatgpt_subscription", "openai_api", "gemini_oauth", "gemini_api")
+        alts: list[ApiConfig] = []
+        for mode in order:
+            if mode == base.provider:
+                continue
+            cfg = self._config_for_provider(mode)
+            if cfg.has_ai_credential() and cfg.google_model:
+                alts.append(cfg)
+        return alts
 
     def _model_cache_key(self, config: ApiConfig) -> str:
         return f"{config.provider}:{config.active_secret()}"
@@ -1658,7 +1739,8 @@ class MainWindow(QMainWindow):
         device = self.devices.currentData()
         mic = self.active_mic_device()
         context = self._active_context_ready()
-        ai_ready = bool(config.has_ai_credential() and config.google_model)
+        primary_ai_ready = bool(config.has_ai_credential() and config.google_model)
+        ai_ready = primary_ai_ready or bool(self.fallback_configs(config))
         has_device = bool((device and device.get("loopback")) or (mic and not mic.get("loopback")))
         has_deepgram = bool(config.deepgram_key.strip())
         source_ready = has_device and has_deepgram
@@ -1674,7 +1756,7 @@ class MainWindow(QMainWindow):
         self.screenshot_btn.setEnabled(can_ask)
         for btn in getattr(self, "tactical_buttons", []):
             btn.setEnabled(can_ask)
-        self.google_test_btn.setEnabled(not practice_active and ai_ready and "google_test" not in self.busy and "oauth" not in self.busy and not self.session)
+        self.google_test_btn.setEnabled(not practice_active and primary_ai_ready and "google_test" not in self.busy and "oauth" not in self.busy and not self.session)
         self.models_btn.setEnabled(not practice_active and config.has_ai_credential() and "models" not in self.busy and "oauth" not in self.busy and not self.session)
         self.audio_test_btn.setEnabled(not practice_active and bool(config.deepgram_key and (device or mic)) and not audio_busy)
         self.refresh_btn.setEnabled(not audio_busy)
@@ -1737,6 +1819,7 @@ class MainWindow(QMainWindow):
             self.start_btn.setToolTip(summary)
 
     def google_changed(self, *_):
+        self._remember_provider_model()
         self.preflight.google = None
         self.google_status.setText("Not tested · run a new answer test after changes.")
         self.update_ready()
@@ -1881,6 +1964,7 @@ class MainWindow(QMainWindow):
                 else:
                     fast = preferred_openai_model(models) if provider in ("chatgpt_subscription", "openai_api") else preferred_flash(models)
                     self.google_model.setCurrentText(fast)
+                self._remember_provider_model(provider)
                 self.footer.setText(f"Loaded {len(models)} {self.provider_label(provider)} models. Select one and test its answer.")
         elif name == "devices":
             self.devices.clear()
@@ -2018,11 +2102,13 @@ class MainWindow(QMainWindow):
                 return
             state = info["state"]
             number, model = info["number"], info["model"]
+            provider = info.get("provider")
+            target = f"{model} ({provider})" if provider else model
             mode = "simple answer" if info.get("simple_format") else "selected style"
             self.recovery_partial = state == "partial"
-            self.recovery_status.setText(f"Attempt {number}/3 · {model} · {mode} · {state}")
+            self.recovery_status.setText(f"Attempt {number}/3 · {target} · {mode} · {state}")
             if state == "requesting" and number > 1:
-                self.footer.setText(f"Recovering answer with {model} · formatting may differ")
+                self.footer.setText(f"Recovering answer with {target} · formatting may differ")
                 self.status_strip.set_answer("waiting for fallback")
             return
         if kind.startswith("test_"):
@@ -2070,7 +2156,27 @@ class MainWindow(QMainWindow):
             self.transcript_view.appendPlainText(entry)
             if self.interim.text().startswith("You: "):
                 self.interim.setText("")
+        elif kind == "mic_utterance":
+            # In dual-audio mode, if system loopback has been silent (e.g. speakers picked up by mic
+            # or user speaking a question directly) and the mic hears a clear question, answer it.
+            text = str(value).strip()
+            system_silent = (time.monotonic() - self._last_system_speech_at) > 15.0
+            detector = is_partnership_cue if self.session_mode == "partnership" else is_question
+            if text and system_silent and self.auto.isChecked() and self.session and not self.stopping and detector(text):
+                self.transcript_view.finish_turn(text)
+                self.selected_turn = None
+                self.pending_utterance = text
+                if not self.question.hasFocus() or not self.question.toPlainText().strip():
+                    self.question.setPlainText(text)
+                    self.question_state.setText("Latest detected question (mic) · edit before answering")
+                decision = self.gate.final(text)
+                if decision not in ("duplicate", "skip", "keep"):
+                    if decision == "restart":
+                        self.cancel_answer(suppress=False)
+                    self.pending_auto = (self.pending_auto + " " + text).strip()
+                    self.timer.start(adaptive_wait(self.pending_auto, self.speed.currentText()))
         elif kind == "final":
+            self._last_system_speech_at = time.monotonic()
             stamp = time.strftime("%H:%M:%S")
             if self.active_mic_device() is not None:
                 speaker = "Partner" if self.session_mode == "partnership" else "Interviewer"
@@ -2081,7 +2187,7 @@ class MainWindow(QMainWindow):
             self.transcript_view.appendPlainText(entry)
             self.interim.setText("")
         elif kind in ("interim", "speaking"):
-            self.timer.stop()
+            detector = is_partnership_cue if self.session_mode == "partnership" else is_question
             if kind == "speaking":
                 self.hypothesis = ""
                 if self.gate.finalized:
@@ -2089,9 +2195,18 @@ class MainWindow(QMainWindow):
                 elif self.speculative and not self.confirmed:
                     self.cancel_answer(suppress=False)
                     self.gate.sent = ""
+                if not self.pending_auto or not detector(self.pending_auto):
+                    self.timer.stop()
             if kind == "interim":
                 self.interim.setText(str(value)[-250:])
+                if self.pending_auto and detector(self.pending_auto) and str(value).strip():
+                    # Delay briefly while more words arrive, but keep a bounded safety timer so
+                    # brief noise/filler interims never strand an already-captured question.
+                    self.timer.start(1200)
+                else:
+                    self.timer.stop()
         elif kind == "utterance":
+            self._last_system_speech_at = time.monotonic()
             self.transcript_view.finish_turn(str(value))
             self.hypothesis = ""
             self.selected_turn = None
@@ -2169,14 +2284,23 @@ class MainWindow(QMainWindow):
             self.generate(self.hypothesis, speculative=True, automatic=True)
 
     def _prewarm_transport(self, provider: str | None = None):
-        mode = provider or self.current_provider()
-        if mode in ("chatgpt_subscription", "openai_api"):
-            try:
-                self.transport.prewarm(mode)
-            except TypeError:
+        modes = [provider or self.current_provider()]
+        for fb in self.fallback_configs():
+            if fb.provider not in modes:
+                modes.append(fb.provider)
+        seen_families: set[str] = set()
+        for mode in modes:
+            family = "openai" if mode in ("chatgpt_subscription", "openai_api") else "gemini"
+            if family in seen_families:
+                continue
+            seen_families.add(family)
+            if family == "openai":
+                try:
+                    self.transport.prewarm(mode)
+                except TypeError:
+                    self.transport.prewarm()
+            else:
                 self.transport.prewarm()
-        else:
-            self.transport.prewarm()
 
     def start_session(self):
         if not self.start_btn.isEnabled():
@@ -2188,6 +2312,7 @@ class MainWindow(QMainWindow):
         self.pending_utterance = ""
         self.stopping = False
         self.coach_started = True
+        self._last_system_speech_at = 0.0
         if self.session_mode == "partnership":
             self.partnership.context().validate()
         else:
@@ -2302,9 +2427,14 @@ class MainWindow(QMainWindow):
         self.answer_cancel = Cancellation()
         cancel = self.answer_cancel
         config, timing = self.config(), self.turn_timing
+        fallbacks = self.fallback_configs(config)
         fallback_enabled = self.fallback_enabled.isChecked()
         models = tuple(self.available_models) if self.available_models_key == self._model_cache_key(config) else ()
-        self.recovery_status.setText("Automatic fallback ready" if fallback_enabled else "Automatic fallback off")
+        if fallback_enabled and fallbacks:
+            backup_names = ", ".join(self.provider_label(c.provider) for c in fallbacks)
+            self.recovery_status.setText(f"Dual fallback ready ({backup_names})")
+        else:
+            self.recovery_status.setText("Automatic fallback ready" if fallback_enabled else "Automatic fallback off")
         self.answer_workspace.begin(
             epoch,
             question,
@@ -2313,7 +2443,8 @@ class MainWindow(QMainWindow):
         )
         self.answer_workspace.entries[-1].timing = self.turn_timing
         self.status_strip.set_answer("waiting")
-        pname = self.provider_label(config.provider)
+        effective_primary = config if (config.has_ai_credential() and config.google_model) else (fallbacks[0] if fallbacks else config)
+        pname = self.provider_label(effective_primary.provider)
         self.status_strip.gemini.setText(f"{pname}: requesting")
         self.footer.setText(
             "Early draft · waiting for final transcript"
@@ -2322,23 +2453,50 @@ class MainWindow(QMainWindow):
         )
         self.busy.add("answer")
         self.update_ready()
+
         def work():
             active_cfg = config
+            active_fallbacks: list[ApiConfig] = []
+            secrets: list[str] = [config.google_key, config.active_secret(), config.deepgram_key]
             try:
-                active_cfg = self.ensure_fresh_config(config)
-                streamer = stream_openai if active_cfg.is_openai() else stream_google
-                answer = stream_with_fallback(active_cfg, prompt, lambda text: self.queue_render(epoch, text), cancel,
-                                       screenshot=screenshot, transport=self.transport,
-                                       timing=lambda stage: self.latency.mark(timing, stage),
-                                       enabled=fallback_enabled, models=models, attempts=timing.attempts,
-                                       stream=streamer,
-                                       progress=lambda info: self._emit_event("answer_recovery", (epoch, info)),
-                                       system_prompt=system_prompt)
+                if config.has_ai_credential():
+                    try:
+                        active_cfg = self.ensure_fresh_config(config)
+                    except Exception:
+                        if not fallbacks:
+                            raise
+                        # Primary OAuth refresh failed; promote first ready fallback provider instead.
+                        active_cfg = config
+                for fb in fallbacks:
+                    secrets.extend([fb.google_key, fb.active_secret()])
+                    try:
+                        fresh_fb = self.ensure_fresh_config(fb)
+                        active_fallbacks.append(fresh_fb)
+                        secrets.append(fresh_fb.active_secret())
+                    except Exception:
+                        continue
+                secrets.append(active_cfg.active_secret())
+                answer = stream_with_fallback(
+                    active_cfg,
+                    prompt,
+                    lambda text: self.queue_render(epoch, text),
+                    cancel,
+                    screenshot=screenshot,
+                    transport=self.transport,
+                    timing=lambda stage: self.latency.mark(timing, stage),
+                    enabled=fallback_enabled,
+                    models=models,
+                    attempts=timing.attempts,
+                    stream_resolver=lambda cfg: stream_openai if cfg.is_openai() else stream_google,
+                    fallback_configs=tuple(active_fallbacks),
+                    progress=lambda info: self._emit_event("answer_recovery", (epoch, info)),
+                    system_prompt=system_prompt,
+                )
                 self._emit_done(f"answer:{epoch}", (epoch, question, answer))
             except Exception as exc:
                 self._emit_failed(
                     f"answer:{epoch}",
-                    safe_error(exc, active_cfg.google_key, active_cfg.active_secret(), active_cfg.deepgram_key),
+                    safe_error(exc, *secrets),
                 )
         threading.Thread(target=work, daemon=True, name=f"answer:{epoch}").start()
 
@@ -2563,8 +2721,10 @@ class MainWindow(QMainWindow):
 
     def save_settings(self):
         try:
+            self._remember_provider_model()
             config = self.config()
             data = {"provider_mode": self.current_provider(),
+                    "provider_models": dict(self._provider_models),
                     "host_id": self.host_id,
                     "chatgpt_custom_client_id": self.chatgpt_custom_client_id.text().strip(),
                     "google_oauth_client_id": self.google_oauth_client_id.text().strip(),
@@ -2599,7 +2759,7 @@ class MainWindow(QMainWindow):
             temp = self.config_path.with_suffix(".tmp")
             temp.write_text(json.dumps(data, indent=2), encoding="utf-8")
             temp.replace(self.config_path)
-            self.footer.setText("Settings saved. One audio check approves both system and mic for this session.")
+            self.footer.setText("Settings saved.")
         except Exception as exc:
             self.footer.setText(safe_error(
                 exc,
@@ -2620,6 +2780,11 @@ class MainWindow(QMainWindow):
             data = json.loads(source.read_text(encoding="utf-8"))
             if isinstance(data.get("host_id"), str) and data["host_id"].strip():
                 self.host_id = data["host_id"].strip()
+            stored_models = data.get("provider_models")
+            if isinstance(stored_models, dict):
+                for mode, model_name in stored_models.items():
+                    if mode in self._provider_models and isinstance(model_name, str) and model_name.strip():
+                        self._provider_models[mode] = model_name.strip()
             self.chatgpt_custom_client_id.setText(str(data.get("chatgpt_custom_client_id", "")))
             self.google_oauth_client_id.setText(str(data.get("google_oauth_client_id", "")))
             self.google_oauth_project_id.setText(str(data.get("google_oauth_project_id", "")))

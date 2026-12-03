@@ -510,3 +510,60 @@ def test_first_render_is_recorded_after_paint(window, app, monkeypatch):
     pump(app, lambda: window.turn_timing and 'first_render' in window.turn_timing.stamps)
     assert 'Time to first words:' in window.latency_status.text()
     assert window.latency.report()['rolling']['count'] == 1
+
+
+def test_ui_dual_gemini_chatgpt_fallback(window, app, monkeypatch):
+    from compass.core import GenerationError
+    seed(window)
+    # Configure BOTH Gemini API key and OpenAI API key simultaneously.
+    window.google_key.setText("g-secret-1")
+    window.openai_key.setText("sk-openai-secret-2")
+    window.update_ready()
+    assert "Dual AI fallback active" in window.dual_ai_status.text()
+    assert len(window.fallback_configs()) == 1
+    assert window.fallback_configs()[0].provider == "openai_api"
+
+    seen_providers = []
+    def fail_gemini(config, prompt, on_text, cancel, **kwargs):
+        seen_providers.append(config.provider)
+        raise GenerationError("Google AI: HTTP 429.", "http_429", True)
+
+    def ok_openai(config, prompt, on_text, cancel, **kwargs):
+        seen_providers.append(config.provider)
+        on_text("Recovered answer from OpenAI.")
+        return "Recovered answer from OpenAI."
+
+    monkeypatch.setattr("compass.ui.stream_google", fail_gemini)
+    monkeypatch.setattr("compass.ui.stream_openai", ok_openai)
+    window.question.setPlainText("Tell me about your architecture?")
+    window.ask()
+    pump(app, lambda: "answer" not in window.busy)
+    assert seen_providers == ["gemini_api", "openai_api"]
+    assert window.answers[-1][1] == "Recovered answer from OpenAI."
+
+
+def test_speaking_noise_and_mic_utterance_fallback(window, app, monkeypatch):
+    seed(window)
+    answered = []
+    def ok_stream(config, prompt, on_text, cancel, **kwargs):
+        q = json.loads(prompt[1])["latest_question"]
+        answered.append(q)
+        on_text("Direct answer")
+        return "Direct answer"
+
+    monkeypatch.setattr("compass.ui.stream_google", ok_stream)
+    window.session = object()
+    window._last_system_speech_at = 0.0
+    # When system audio is silent, a clear question picked up by mic_utterance auto-answers.
+    window.on_event("mic_utterance", "Great, tell me about your experience with Python.")
+    # A stray VAD 'speaking' blip must NOT cancel the armed auto-answer timer.
+    window.on_event("speaking", "")
+    assert window.timer.isActive()
+    pump(app, lambda: len(answered) == 1)
+    assert answered == ["Great, tell me about your experience with Python."]
+    # Once system audio is active, mic_utterance (user's own answer) is ignored.
+    window.on_event("final", "Interviewer speaking on system audio")
+    window.on_event("mic_utterance", "What did I build next?")
+    assert not window.pending_auto
+    window.session = None
+
