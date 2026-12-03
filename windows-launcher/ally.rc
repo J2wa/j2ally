@@ -1,8 +1,8 @@
 #include <windows.h>
-1 ICON "../assets/ally.ico"
+1 ICON "../assets/aces-ally.ico"
 1 VERSIONINFO
-FILEVERSION 2,0,0,0
-PRODUCTVERSION 2,0,0,0
+FILEVERSION 3,0,0,0
+PRODUCTVERSION 3,0,0,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -10,12 +10,12 @@ BEGIN
  BEGIN
   BLOCK "040904b0"
   BEGIN
-   VALUE "CompanyName", "ACES INTELLIGENCE\0"
-   VALUE "FileDescription", "ALLY - ACES INTELLIGENCE INTERVIEW ASSISTANT\0"
-   VALUE "FileVersion", "2.0.0\0"
-   VALUE "ProductName", "ALLY\0"
-   VALUE "ProductVersion", "2.0.0\0"
-   VALUE "OriginalFilename", "ALLY.exe\0"
+   VALUE "CompanyName", "Aces Intelligence\0"
+   VALUE "FileDescription", "ACES Ally - Aces Intelligence Interview & Partnership Copilot\0"
+   VALUE "FileVersion", "3.0.0\0"
+   VALUE "ProductName", "ACES Ally\0"
+   VALUE "ProductVersion", "3.0.0\0"
+   VALUE "OriginalFilename", "ACES-Ally.exe\0"
   END
  END
  BLOCK "VarFileInfo"

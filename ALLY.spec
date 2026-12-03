@@ -15,7 +15,7 @@ a = Analysis(
     noarchive=False,
 )
 pyz = PYZ(a.pure)
-exe = EXE(pyz, a.scripts, a.binaries, a.datas, [], name="ALLY",
+exe = EXE(pyz, a.scripts, a.binaries, a.datas, [], name="ACES-Ally",
           debug=False, bootloader_ignore_signals=False, strip=False, upx=False,
           console=False, disable_windowed_traceback=False,
-          icon=str(project / "assets" / "ally.ico"))
+          icon=str(project / "assets" / "aces-ally.ico"))

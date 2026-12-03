@@ -6,10 +6,11 @@ import threading
 
 from PySide6.QtCore import QObject, Signal, QTimer, QProcess, Qt
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
-                              QSpinBox, QPushButton, QPlainTextEdit, QTextBrowser)
+                              QSpinBox, QPushButton, QPlainTextEdit, QTextBrowser, QFileDialog)
 
 from .audio import LiveSession, list_microphones
 from .core import CoachError, safe_error
+from .logo import AcesLoadingBadge
 from .practice import (PracticeSession, FOCUSES, DIFFICULTIES, REQUEST_SECONDS,
                        generate_questions, score_answer)
 from .transport import Cancellation
@@ -51,10 +52,14 @@ class PracticePage(QWidget):
         self.speech_timer.setSingleShot(True)
         self.speech_timer.timeout.connect(self.speech_timeout)
         layout = QVBoxLayout(self)
+        header = QHBoxLayout()
         heading = QLabel("Practice interview")
         heading.setObjectName("heading")
-        layout.addWidget(heading)
-        note = QLabel("ALLY asks; you answer. Uses your imported resume and job description. Feedback is AI-generated coaching, not a hiring assessment.")
+        header.addWidget(heading, 1)
+        self.loading_badge = AcesLoadingBadge("Preparing…")
+        header.addWidget(self.loading_badge)
+        layout.addLayout(header)
+        note = QLabel("ACES Ally asks; you answer. Uses your imported resume and job description. Feedback is AI-generated coaching, not a hiring assessment.")
         note.setWordWrap(True)
         layout.addWidget(note)
         options = QHBoxLayout()
@@ -66,7 +71,9 @@ class PracticePage(QWidget):
         layout.addLayout(options)
         row = QHBoxLayout()
         self.start = self.button("Start practice", self.begin, row)
+        self.start.setObjectName("primary")
         self.cancel_button = self.button("Cancel session", self.cancel_session, row)
+        self.export_btn = self.button("Export practice report…", self.export_report, row)
         layout.addLayout(row)
         self.status = QLabel("Add API keys and import your context in the first two pages. Nothing from Practice is saved automatically.")
         self.status.setWordWrap(True)
@@ -117,12 +124,21 @@ class PracticePage(QWidget):
     def active(self):
         return self.session.state in ("generating", "answering", "grading", "feedback")
 
+    def apply_theme_style(self, theme_name: str, reduced_motion: bool = False):
+        self.loading_badge.set_theme(theme_name)
+        self.loading_badge.set_reduced_motion(reduced_motion)
+
     def update_controls(self):
         answering = self.session.state == "answering"
         recording = self.microphone is not None
         waiting = self.request_kind is not None
         self.start.setEnabled(not self.active and not waiting and not recording)
         self.cancel_button.setEnabled(self.active or waiting or recording)
+        self.export_btn.setEnabled(bool(self.session.results))
+        if waiting:
+            self.loading_badge.start("Generating questions…" if self.request_kind == "questions" else "Evaluating answer…")
+        else:
+            self.loading_badge.stop()
         for widget in (self.focus, self.difficulty, self.count):
             widget.setEnabled(not self.active and not waiting)
         self.answer.setReadOnly(not answering or waiting)
@@ -135,6 +151,48 @@ class PracticePage(QWidget):
         self.refresh.setEnabled(not recording and not waiting)
         self.silence_button.setEnabled(self.speech.state() != QProcess.ProcessState.NotRunning)
         self.changed.emit()
+
+    def export_report(self):
+        if not self.session.results:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export ACES Ally Practice Report", "", "Markdown (*.md)",
+            options=QFileDialog.Option.DontUseNativeDialog,
+        )
+        if not path:
+            return
+        try:
+            summary = self.session.summary()
+            lines = [
+                "# ACES Ally — Practice Interview Report",
+                "",
+                f"- **Focus:** {self.session.focus}",
+                f"- **Difficulty:** {self.session.difficulty}",
+                f"- **Average score:** {summary['average']:.2f}/5" if summary["average"] is not None else "- **Average score:** —",
+                "",
+            ]
+            for idx, item in enumerate(self.session.results, start=1):
+                fb = item["feedback"]
+                lines.extend([
+                    f"## Question {idx} ({item['question']['type'].title()}) — Score {fb['score']}/5",
+                    "",
+                    f"**Question:** {item['question']['question']}",
+                    "",
+                    f"**Your answer:** {item['answer']}",
+                    "",
+                    "**Strengths:**",
+                    *[f"- {s}" for s in fb["strengths"]],
+                    "",
+                    "**Improvements:**",
+                    *[f"- {imp}" for imp in fb["improvements"]],
+                    "",
+                    f"**Stronger sample answer:** {fb['sample_answer']}",
+                    "",
+                ])
+            Path(path).write_text("\n".join(lines), encoding="utf-8")
+            self.status.setText("Practice report exported to Markdown.")
+        except OSError as exc:
+            self.status.setText(str(exc))
 
     def begin(self):
         if self.active or self.request_kind or self.microphone:

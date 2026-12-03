@@ -13,8 +13,8 @@ if errorlevel 1 goto fail
 ".venv\Scripts\python.exe" -m PyInstaller --noconfirm --clean ALLY.spec
 if errorlevel 1 goto fail
 echo.
-echo Built: dist\ALLY.exe
-echo The single ALLY.exe file can be copied to another Windows x64 PC.
+echo Built: dist\ACES-Ally.exe
+echo The single ACES-Ally.exe file can be copied to another Windows x64 PC.
 pause
 exit /b 0
 :fail

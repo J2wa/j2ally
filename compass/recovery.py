@@ -64,7 +64,8 @@ def relaxed_prompt(prompt):
 def stream_with_fallback(config, prompt, on_text, cancel=None, *, enabled=True,
                          models=(), screenshot=None, timing=None, transport=None,
                          progress=None, attempts=None, clock=time.monotonic,
-                         stream=None, discover=None, timer_factory=threading.Timer):
+                         stream=None, discover=None, timer_factory=threading.Timer,
+                         system_prompt=None):
     """One primary plus at most two simple-format attempts; accept any usable format.
 
     Partial drafts remain visible until replacement text arrives. Replacements replace
@@ -72,9 +73,10 @@ def stream_with_fallback(config, prompt, on_text, cancel=None, *, enabled=True,
     Cancellation, validation/auth errors and provider blocks never trigger fallbacks.
     """
     stream = stream or stream_google
+    extra = {"system_prompt": system_prompt} if system_prompt is not None else {}
     if not enabled:
         return stream(config, prompt, on_text, cancel, screenshot=screenshot,
-                      timing=timing, transport=transport)
+                      timing=timing, transport=transport, **extra)
     selected = config.google_model.removeprefix("models/").strip()
     if not config.google_key or not re.fullmatch(r"gemini-[A-Za-z0-9._-]+", selected):
         raise CoachError("Paste a Google AI Studio key and select a Gemini model.")
@@ -127,7 +129,7 @@ def stream_with_fallback(config, prompt, on_text, cancel=None, *, enabled=True,
             result = stream(replace(config, google_model=model), relaxed_prompt(prompt) if simple else prompt,
                             receive, child, screenshot=screenshot, transport=transport,
                             timing=stamp, simple=simple, strict=True,
-                            timeout=(min(4, seconds / 2), min(8, seconds / 2)))
+                            timeout=(min(4, seconds / 2), min(8, seconds / 2)), **extra)
             cancelled()
             if child.is_set() or clock() >= deadline:
                 raise GenerationError("Answer attempt timed out.", "timeout")

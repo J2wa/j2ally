@@ -1,10 +1,11 @@
-"""Render synthetic UI examples offscreen. No API calls or private context."""
+"""Render synthetic ACES Ally UI examples offscreen. No API calls or private context."""
 import os
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from pathlib import Path
 import tempfile
 from PySide6.QtWidgets import QApplication
 from compass import ui
+from compass.logo import AcesSplashScreen
 
 
 def main():
@@ -12,10 +13,20 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     app = QApplication([])
     ui.MainWindow.refresh_devices = lambda _: None
+
+    # Render branded startup splash screen
+    splash = AcesSplashScreen(reduced_motion=True)
+    splash.set_progress(88, 'Loading ACES Ally · Aces Intelligence')
+    splash.show()
+    for _ in range(4):
+        app.processEvents()
+    splash.grab().save(str(output / 'splash.png'))
+    splash.complete()
+
     with tempfile.TemporaryDirectory() as preferences:
         os.environ['LOCALAPPDATA'] = preferences
         window = ui.MainWindow(app)
-        window.resize(1440, 1180)
+        window.resize(1440, 1100)
         window.show(); window.go(2); window.set_preset('Side by side')
         window.transcript_view.appendPlainText('[14:32:08] How would you test a new API?')
         window.transcript_view.finish_turn('How would you test a new API?')
@@ -29,13 +40,24 @@ def main():
         workspace.begin(2, 'How would you investigate intermittent failures?', 1)
         workspace.update_answer(2, 'I would **reproduce the failure**, isolate the conditions, and verify the fix.\n\n## Key points\n- Capture **logs and request IDs**.\n- Compare passing and failing inputs.\n- Add a regression check.\n\n## Example check\n```python\nassert response.status_code == 200\nassert "result" in response.json()\n```\n\n## Resume evidence / confirm\nConfirm the tools and project examples you have used.', 'done')
         workspace.latest(); window.status_strip.set_answer('done')
-        window.footer.setText('Synthetic demo · no API keys or private documents · no network calls')
+        window.footer.setText('Synthetic demo · ACES Ally · no API keys or private documents · no network calls')
         for theme, filename in [('Dark', 'dark.png'), ('Light', 'light.png'), ('High contrast', 'high-contrast.png')]:
             window.theme_choice.setCurrentText(theme)
             for _ in range(4): app.processEvents()
             workspace.browser.verticalScrollBar().setValue(0)
             window.grab().save(str(output / filename))
-        window.theme_choice.setCurrentText('Dark'); window.go(4)
+
+        # Partnership Meeting Hub screenshot
+        window.theme_choice.setCurrentText('Dark')
+        window.partnership.partner_name.setText('Northstar Cloud Systems')
+        window.partnership.partner_brief.setPlainText('Enterprise cloud integrator serving 40+ mid-market organizations seeking real-time AI workflow copilots.')
+        window.partnership.commitment_input.setText('Share API sandbox access & security overview by Friday')
+        window.partnership.add_commitment()
+        window.go(5)
+        for _ in range(4): app.processEvents()
+        window.grab().save(str(output / 'partnership.png'))
+
+        window.go(4)
         window.settings_search.setText('appearance')
         for _ in range(3): app.processEvents()
         window.grab().save(str(output / 'settings.png'))

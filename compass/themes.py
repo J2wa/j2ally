@@ -5,9 +5,51 @@ from PySide6.QtGui import QColor, QFont, QPalette
 SPACE = {"xs": 4, "sm": 8, "md": 12, "lg": 16, "xl": 24}
 TYPE = {"small": 12, "body": 14, "heading": 24, "answer": 22}
 COLORS = {
-    "Dark": dict(bg="#10151e", panel="#18212e", input="#111b28", text="#edf2fa", muted="#a8b8cb", border="#42546b", accent="#afd1ff", accent_text="#102139", hover="#2a405d", answer="#182434", code="#0d1622", error="#ffd5c9", error_bg="#4c2724"),
-    "Light": dict(bg="#f2f5f9", panel="#ffffff", input="#f7f9fc", text="#17283f", muted="#52647a", border="#9aaec7", accent="#164a8b", accent_text="#ffffff", hover="#dce8f7", answer="#ffffff", code="#e9eff7", error="#842810", error_bg="#ffede7"),
-    "High contrast": dict(bg="#000000", panel="#000000", input="#000000", text="#ffffff", muted="#ffffff", border="#ffffff", accent="#ffff00", accent_text="#000000", hover="#242424", answer="#000000", code="#000000", error="#ffffff", error_bg="#000000"),
+    "Dark": dict(
+        bg="#0b1120",
+        panel="#131c31",
+        input="#0d1526",
+        text="#eef3fc",
+        muted="#9eb0cc",
+        border="#2b3d5e",
+        accent="#6fa8ff",
+        accent_text="#071329",
+        hover="#1d2d4d",
+        answer="#111a2e",
+        code="#091020",
+        error="#ffd5c9",
+        error_bg="#4c2320",
+    ),
+    "Light": dict(
+        bg="#f3f6fc",
+        panel="#ffffff",
+        input="#f7f9fd",
+        text="#0e1b33",
+        muted="#51627d",
+        border="#c5d2e8",
+        accent="#0a3594",
+        accent_text="#ffffff",
+        hover="#e3ecfb",
+        answer="#ffffff",
+        code="#ebf1fa",
+        error="#842810",
+        error_bg="#ffede7",
+    ),
+    "High contrast": dict(
+        bg="#000000",
+        panel="#000000",
+        input="#000000",
+        text="#ffffff",
+        muted="#ffffff",
+        border="#ffffff",
+        accent="#ffff00",
+        accent_text="#000000",
+        hover="#242424",
+        answer="#000000",
+        code="#000000",
+        error="#ffffff",
+        error_bg="#000000",
+    ),
 }
 
 
@@ -30,42 +72,50 @@ def stylesheet(name="Dark", compact=False, family="Segoe UI"):
     return f"""
 QWidget {{ background: {c['bg']}; color: {c['text']}; font-family: '{family}'; font-size: 14px; }}
 QLabel {{ background: transparent; }}
-QLabel#brand {{ font-size: 38px; font-weight: 800; letter-spacing: 2px; }}
+QLabel#brand {{ font-size: 24px; font-weight: 800; letter-spacing: 0.6px; }}
 QLabel#heading {{ font-size: 24px; font-weight: 700; }}
-QLabel#eyebrow {{ font-size: 12px; font-weight: 700; color: {c['accent']}; }}
+QLabel#eyebrow {{ font-size: 11px; font-weight: 700; letter-spacing: 1px; color: {c['accent']}; }}
 QLabel#muted, QLabel#interim {{ color: {c['muted']}; }}
-QLabel#badge, QLabel#questionState {{ background: {c['hover']}; color: {c['text']}; padding: 6px; border-radius: 6px; }}
-QFrame#sidebar, QFrame#card, QWidget#statusStrip {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 8px; }}
+QLabel#badge, QLabel#questionState {{ background: {c['hover']}; color: {c['text']}; padding: 6px 8px; border-radius: 6px; }}
+QLabel#modePill {{ background: {c['hover']}; color: {c['accent']}; border: 1px solid {c['accent']}; padding: 4px 10px; border-radius: 12px; font-size: 12px; font-weight: 700; }}
+QLabel#speakMeta {{ color: {c['muted']}; font-size: 12px; font-weight: 600; }}
+QFrame#sidebar, QFrame#card, QWidget#statusStrip {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 10px; }}
 QFrame#card QLabel {{ background: transparent; }}
-QPushButton, QToolButton {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 6px; padding: {pad}px 12px; font-weight: 600; }}
+QPushButton, QToolButton {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 7px; padding: {pad}px 12px; font-weight: 600; }}
 QPushButton:hover, QToolButton:hover {{ background: {c['hover']}; }}
 QPushButton:focus, QToolButton:focus, QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus {{ border: 2px solid {c['accent']}; }}
 QPushButton:disabled, QToolButton:disabled {{ color: {c['muted']}; }}
-QPushButton#primary, QPushButton:checked {{ background: {c['accent']}; color: {c['accent_text']}; }}
-QPushButton#primary:disabled, QPushButton#danger:disabled {{ background: {c['panel']}; color: {c['muted']}; }}
-QPushButton#danger {{ color: {c['error']}; background: {c['error_bg']}; }}
-QPushButton#nav {{ text-align: left; border: 0; background: transparent; padding: {pad}px; }}
-QPushButton#nav:checked {{ background: {c['hover']}; color: {c['text']}; }}
-QLineEdit, QComboBox, QSpinBox, QFontComboBox, QPlainTextEdit, QTextBrowser {{ background: {c['input']}; color: {c['text']}; border: 1px solid {c['border']}; border-radius: 6px; padding: {pad}px; selection-background-color: {c['accent']}; selection-color: {c['accent_text']}; }}
+QPushButton#primary, QPushButton:checked {{ background: {c['accent']}; color: {c['accent_text']}; border-color: {c['accent']}; }}
+QPushButton#primary:disabled, QPushButton#danger:disabled {{ background: {c['panel']}; color: {c['muted']}; border-color: {c['border']}; }}
+QPushButton#danger {{ color: {c['error']}; background: {c['error_bg']}; border-color: {c['error']}; }}
+QPushButton#chip {{ padding: 4px 10px; border-radius: 14px; font-size: 12px; font-weight: 600; }}
+QPushButton#nav {{ text-align: left; border: 0; border-left: 3px solid transparent; border-radius: 6px; background: transparent; padding: {pad}px 10px; }}
+QPushButton#nav:hover {{ background: {c['hover']}; }}
+QPushButton#nav:checked {{ background: {c['hover']}; color: {c['text']}; border-left: 3px solid {c['accent']}; }}
+QLineEdit, QComboBox, QSpinBox, QFontComboBox, QPlainTextEdit, QTextBrowser {{ background: {c['input']}; color: {c['text']}; border: 1px solid {c['border']}; border-radius: 7px; padding: {pad}px; selection-background-color: {c['accent']}; selection-color: {c['accent_text']}; }}
 QComboBox QAbstractItemView {{ background: {c['panel']}; color: {c['text']}; selection-background-color: {c['hover']}; }}
 QTextBrowser#answerCanvas {{ background: {c['answer']}; color: {c['text']}; border: 1px solid {c['border']}; padding: {pad}px; }}
-QLabel#practiceQuestion {{ background: {c['panel']}; border: 1px solid {c['border']}; padding: 14px; border-radius: 8px; font-size: 22px; }}
+QLabel#practiceQuestion {{ background: {c['panel']}; border: 1px solid {c['border']}; padding: 14px; border-radius: 10px; font-size: 22px; }}
 QCheckBox {{ spacing: 8px; padding: 4px 0; }}
 QProgressBar {{ background: {c['input']}; border: 1px solid {c['border']}; border-radius: 3px; max-height: 8px; }}
-QProgressBar::chunk {{ background: {c['accent']}; }}
+QProgressBar::chunk {{ background: {c['accent']}; border-radius: 2px; }}
 QScrollArea {{ border: 0; }}
-QSplitter::handle {{ background: {c['border']}; }}
+QSplitter::handle {{ background: {c['border']}; border-radius: 2px; }}
+QTabWidget::pane {{ border: 1px solid {c['border']}; border-radius: 8px; background: {c['bg']}; padding: 6px; }}
+QTabBar::tab {{ background: {c['panel']}; color: {c['muted']}; border: 1px solid {c['border']}; padding: 8px 14px; border-top-left-radius: 7px; border-top-right-radius: 7px; margin-right: 4px; font-weight: 600; }}
+QTabBar::tab:selected {{ background: {c['hover']}; color: {c['text']}; border-bottom: 2px solid {c['accent']}; }}
 QMenu, QMenuBar {{ background: {c['panel']}; color: {c['text']}; }}
 QMenu::item:selected {{ background: {c['hover']}; }}
 QToolTip {{ background: {c['panel']}; color: {c['text']}; border: 1px solid {c['border']}; }}
 QWidget#errorBanner {{ background: {c['error_bg']}; color: {c['error']}; border: 1px solid {c['error']}; border-radius: 6px; }}
+QWidget#acesLoadingBadge {{ background: {c['hover']}; border: 1px solid {c['accent']}; border-radius: 14px; }}
 """
 
 
 def document_style(name, size=22, family="Segoe UI"):
     c = COLORS[name]
     family = family.replace("'", "").replace('"', '')
-    return f"body {{ color: {c['text']}; font-family: '{family}'; font-size: {size}px; }} p {{ margin: 8px 0 12px; }} h1,h2,h3 {{ color: {c['accent']}; margin: 12px 0 8px; }} li {{ margin: 6px 0; }} pre {{ background: {c['code']}; padding: 12px; white-space: pre-wrap; }} code,pre {{ font-family: Consolas, 'Cascadia Mono', monospace; }} a {{ color: {c['accent']}; }} .summary {{ font-size: {size + 4}px; font-weight: 600; }}"
+    return f"body {{ color: {c['text']}; font-family: '{family}'; font-size: {size}px; }} p {{ margin: 8px 0 12px; }} h1,h2,h3 {{ color: {c['accent']}; margin: 12px 0 8px; }} li {{ margin: 6px 0; }} pre {{ background: {c['code']}; padding: 12px; white-space: pre-wrap; }} code,pre {{ font-family: Consolas, 'Cascadia Mono', monospace; }} a {{ color: {c['accent']}; }} .summary {{ font-size: {size + 4}px; font-weight: 600; }} table {{ border-collapse: collapse; width: 100%; margin: 8px 0; }} th, td {{ border: 1px solid {c['border']}; padding: 6px 8px; text-align: left; }}"
 
 
 def apply_theme(app, choice, compact=False, family="Segoe UI"):
@@ -84,15 +134,16 @@ def apply_theme(app, choice, compact=False, family="Segoe UI"):
     app.setStyleSheet(stylesheet(name, compact, family))
     return name
 
+
 # Overlay is intentionally dark regardless of the Standard view theme.
-OVERLAY = dict(panel='#14161b', raised='#1b1e25', border='#2b303b', text='#e8eaf0',
-               muted='#a3abbd', accent='#8aa4ff', success='#3ddc97', red='#c9252d',
-               white='#ffffff', ink='#101218', keyword='#c8a6ff', types='#72dccc',
-               function='#9fc5ff', number='#ffcf89', comment='#a3abbd')
-ACCENTS = {'Periwinkle': '#8aa4ff', 'Mint': '#83dbbe', 'Lavender': '#c4a5ff', 'Sand': '#edc58b'}
+OVERLAY = dict(panel='#111622', raised='#192030', border='#2a354d', text='#edf2fc',
+               muted='#9aa9c4', accent='#6fa8ff', success='#3ddc97', red='#c9252d',
+               white='#ffffff', ink='#0b0f19', keyword='#c8a6ff', types='#72dccc',
+               function='#9fc5ff', number='#ffcf89', comment='#9aa9c4')
+ACCENTS = {'Aces Blue': '#6fa8ff', 'Periwinkle': '#8aa4ff', 'Mint': '#83dbbe', 'Lavender': '#c4a5ff', 'Sand': '#edc58b'}
 
 
-def overlay_styles(accent='Periwinkle'):
+def overlay_styles(accent='Aces Blue'):
     c = dict(OVERLAY, accent=ACCENTS.get(accent, OVERLAY['accent']))
     return f"""
 QWidget#overlayRoot {{ background: {c['ink']}; color: {c['text']}; font-family: Inter, 'Segoe UI'; font-size: 13px; }}

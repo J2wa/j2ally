@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-echo ALLY - Windows setup
+echo ACES Ally - Windows setup (Aces Intelligence)
 echo.
 py -3.12 -c "import struct; assert struct.calcsize('P') == 8" >nul 2>&1
 if errorlevel 1 (
@@ -19,7 +19,7 @@ if errorlevel 1 goto fail
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt
 if errorlevel 1 goto fail
 echo.
-echo Setup complete. Double-click Launch.cmd to open ALLY.
+echo Setup complete. Double-click Launch.cmd to open ACES Ally.
 pause
 exit /b 0
 :fail

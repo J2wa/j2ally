@@ -140,7 +140,7 @@ class LiveSession:
         if self.source not in ("system", "practice_microphone"):
             raise CoachError("Unknown audio source.")
         if self.source == "system" and not self.device.get("loopback"):
-            raise CoachError("ALLY captures system audio only. Choose your meeting's speaker/headphone output.")
+            raise CoachError("ACES Ally captures system audio only. Choose your meeting's speaker/headphone output.")
         if self.source == "practice_microphone" and self.device.get("loopback"):
             raise CoachError("Practice recording requires a microphone, not system audio.")
         if not self.config.deepgram_key.strip():

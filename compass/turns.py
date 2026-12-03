@@ -54,10 +54,10 @@ class TurnGate:
         self.finalized = False
         self.suppressed = False
 
-    def speculate(self, text, silence_ms, speed):
+    def speculate(self, text, silence_ms, speed, detector=is_question):
         if self.sent or self.finalized or self.suppressed or speed == "Careful":
             return False
-        if silence_ms < SPEEDS[speed][1] or not is_question(text):
+        if silence_ms < SPEEDS[speed][1] or not detector(text):
             return False
         self.sent = text
         return True

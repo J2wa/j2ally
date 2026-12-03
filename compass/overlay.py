@@ -5,6 +5,7 @@ from PySide6.QtGui import (QPainter, QPen, QColor, QIcon, QPixmap, QFontDatabase
                           QTextCursor, QTextCharFormat, QAccessible, QAccessibleAnnouncementEvent)
 from PySide6.QtWidgets import (QWidget, QFrame, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
                               QComboBox, QLineEdit, QMenu, QApplication, QMessageBox, QSizeGrip)
+from .logo import AcesLogoWidget
 from .reading import RichAnswer
 from .themes import OVERLAY, ACCENTS, overlay_styles, COLORS
 
@@ -67,8 +68,10 @@ class OverlayView(QWidget):
         self.root = QVBoxLayout(self); self.root.setContentsMargins(6,6,6,6); self.root.setSpacing(10)
         toolbar, row = self.panel(44 if compact else 54)
         self.toolbar = toolbar; toolbar.installEventFilter(self)
-        mark = QLabel('A'); mark.setObjectName('mark'); mark.setFixedSize(28,28); mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        row.addWidget(mark)
+        self.mark = AcesLogoWidget(size=32, theme='Overlay', wordmark='hide', loading=False, track=False,
+                                   reduced_motion=owner.reduced_motion.isChecked())
+        self.mark.setToolTip('ACES Ally — Aces Intelligence')
+        row.addWidget(self.mark)
         self.audio = self.button('Start listening', self.toggle_audio, row)
         self.model = QComboBox(); self.model.setMaximumWidth(140); self.model.setAccessibleName('Gemini model')
         self.model.currentTextChanged.connect(self.select_model); row.addWidget(self.model)
@@ -88,9 +91,17 @@ class OverlayView(QWidget):
         menu = QMenu(self.more)
         for title, callback in [('Standard', lambda: owner.set_shell('Standard')),
                                 ('Overlay', lambda: owner.set_shell('Overlay')),
+                                ('Interview mode', lambda: owner.set_session_mode('interview')),
+                                ('Partnership mode', lambda: owner.set_session_mode('partnership')),
                                 ('Cancel answer', owner.cancel_answer), ('Export session notes', owner.export_notes),
                                 ('Settings', self.settings)]:
             menu.addAction(title, callback)
+        menu.addSeparator()
+        for title, kind in [('Partnership: Handle objection', 'objection'),
+                            ('Partnership: Discovery questions', 'discovery'),
+                            ('Partnership: Propose next steps', 'next_steps')]:
+            menu.addAction(title, lambda checked=False, k=kind: owner.run_partnership_tactic(k))
+        menu.addSeparator()
         top = menu.addAction('Always on top'); top.setCheckable(True); top.setChecked(owner.on_top.isChecked()); top.toggled.connect(owner.on_top.setChecked)
         protected = menu.addAction('Exclude supported screen captures'); protected.setCheckable(True); protected.setChecked(owner.protection.isChecked()); protected.toggled.connect(owner.protection.setChecked)
         self.more.setMenu(menu)
@@ -182,6 +193,8 @@ class OverlayView(QWidget):
         listening = bool(o.session) and not o.stopping
         active = 'answer' in o.busy
         self.state = 'answering' if active else 'listening' if listening else 'idle'
+        self.mark.set_reduced_motion(o.reduced_motion.isChecked())
+        self.mark.set_loading(active)
         self.level.level = o.meter.value(); self.level.update()
         interim = o.interim.text()
         text = interim or (o.transcript_view.turns[-1][1] if o.transcript_view.turns else 'Listening to system audio...' if listening else 'Ready. Press Start to listen.')

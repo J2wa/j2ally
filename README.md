@@ -1,19 +1,35 @@
-# ALLY 2.1 for Windows
+# ACES Ally 3.0 for Windows (Aces Intelligence)
 
-A native desktop interview coach using your **Google Gemini** key for answer guidance and **Deepgram** key for live speech transcription. Bring your own resume and job description. The app streams suggestions, key talking points, and supporting resume evidence.
+A native desktop **interview coach & partnership meeting copilot** by **Aces Intelligence**, using your **Google Gemini** key for real-time answer guidance and **Deepgram** key for live speech transcription. Bring your own resume and job description for interviews — or configure your company profile, commercial guardrails, and partner brief for live partnership meetings.
 
 ## Get started
 
-1. Download **ALLY.exe** and double-click it on Windows 10/11 x64.
-2. The first launch unpacks the bundled runtime into `%LOCALAPPDATA%\AcesIntelligence\ALLY`. Allow about a minute and approximately 400 MB of free disk space. Later launches reuse it.
-3. No Python installation is required for ALLY.exe. The first launch uses Windows' built-in PowerShell `Expand-Archive`; it downloads nothing. Managed PCs must permit that command.
-4. ALLY is unsigned. Windows may show an unknown-publisher prompt. Screen-share privacy and live APIs must be tested on your own Windows PC.
-5. Under **API & audio**, paste a **Google AI Studio / Gemini Developer API** key. Click **Load available models**, select a Gemini text model (a Flash model is a good starting point for low latency), optionally use **Test Gemini (optional)**. Vertex AI credentials are not supported by this endpoint.
-6. Paste your **Deepgram** key. Select the speech model, language, and the system output used by your meeting. ALLY captures system audio only. Microphone devices are never selected.
-7. Under **Your context**, import a PDF, DOCX, TXT or Markdown resume and paste/import the job description. Review the extracted text. Scanned PDFs need OCR outside this app. Context fields have an 80,000-character limit each.
-8. Open **Live coach**, confirm permission to transcribe/use assistance, then click **Test + start coach**. Play speech through your selected headphones/speakers during the four-second test. After one successful test, listening starts automatically. Use assistance in settings that allow it.
+1. Download **ACES-Ally.exe** and double-click it on Windows 10/11 x64.
+2. On startup, the animated **Aces Intelligence** vector logo splash screen introduces the app while initializing the workspace. (Click anywhere to skip, or toggle it in **Settings → Appearance**.)
+3. For the self-extracting launcher, the first launch unpacks the bundled runtime into `%LOCALAPPDATA%\AcesIntelligence\ACESAlly`. Allow about a minute and approximately 400 MB of free disk space. Later launches reuse it.
+4. No Python installation is required for ACES-Ally.exe. The first launch uses Windows' built-in PowerShell `Expand-Archive`; it downloads nothing. Managed PCs must permit that command.
+5. ACES Ally is unsigned. Windows may show an unknown-publisher prompt. Screen-share privacy and live APIs must be tested on your own Windows PC.
+6. Under **API & audio**, paste a **Google AI Studio / Gemini Developer API** key (use **Show / Hide** to verify). Click **Load available models**, select a Gemini text model (a Flash model is a good starting point for low latency), optionally use **Test Gemini (optional)**. Vertex AI credentials are not supported by this endpoint.
+7. Paste your **Deepgram** key. Select the speech model, language, and the system output used by your meeting. ACES Ally captures system audio only. Microphone devices are never selected in Live mode.
+8. For **Interviews**: under **Your context**, import a PDF, DOCX, TXT or Markdown resume and paste/import the job description. For **Partnership Meetings**: open **05 Partnership**, customize your company profile (pre-seeded with an editable **Aces Intelligence** template), commercial guardrails, and partner brief, then click **Launch Live Partnership Mode →**.
+9. Open **Live coach**, confirm permission to transcribe/use assistance, then click **Test + start coach**. Play speech through your selected headphones/speakers during the four-second test. After one successful test, listening starts automatically. Use assistance in settings that allow it.
 
 Only one successful transcription check is needed per app session for the current Deepgram settings and output device. Stop/start reuses the result. Once the live coach has started, subsequent starts and reconnections do not require another audio test. Temporary connection failures reconnect automatically; invalid credentials or settings need correction. Speech during an outage may be missed. The Google answer test is optional. Manual questions and screenshots work with Google credentials and context without a transcription test.
+
+## New in 3.0 — ACES Ally
+
+- **ACES Ally Rebrand & Aces Intelligence Animated Logo**: Native vector `AcesLogoWidget` (ported directly from the official `aces-logo.js` geometry) drives the **startup splash screen** (vector stroke draw, fill-in, bouncing "i" dot, diagonal "ACES INTELLIGENCE" wordmark), **live loading indicators** (lettering wave + pulsing cobalt glow across Sidebar, Setup, Live Coach, Practice, Partnership, and Overlay), and updated multi-resolution Windows `.ico` / `.svg` icons. Respects reduced motion and High Contrast mode.
+- **Partnership Meeting Hub (`05 Partnership`) & Live Partnership Mode**:
+  - **Company & Partner Dossier**: Pre-loaded with an editable **Aces Intelligence** company template, commercial & legal guardrails (red lines), partner profile, partnership model selector (Strategic Alliance, Technology/API Integration, Channel/Reseller, Co-Marketing, Enterprise Pilot/POC, Joint Venture, etc.), meeting goal, document import (PDF/DOCX/TXT/MD), and Save/Load Partnership Profile (`.json`, no API keys).
+  - **Live Partnership Mode**: Toggle between **Interview Coach** and **Partnership Meeting** in Live Coach, View menu, or Overlay. Uses a dedicated partnership system prompt with strict truthfulness & commercial guardrails (`Confirm internally before committing`), partnership-tailored answer styles, partnership cue detection (pricing, exclusivity, compliance, pilot, objection cues), partnership slide/proposal screenshot analysis, and 1-click **Partnership Playbooks** (**Handle Objection**, **Discovery Questions**, **Propose Next Steps**, **Spot Risks & Red Lines**).
+  - **Pre-Meeting Battlecard**: One-click grounded battlecard with 30-second executive pitch, mutual synergies, discovery questions, guardrail-safe objection responses, red lines, and next-step options.
+  - **Live Commitments Tracker & Post-Meeting Follow-Up**: Log commitments with owners during the meeting, then generate a grounded executive summary, action items table, open risks list, and ready-to-send partner follow-up email — plus full Markdown report export.
+- **Workspace & Productivity Upgrades**:
+  - **Answer Pinning (`☆ Pin` / `★ Pinned`)**, **Estimated Speak Time & Word Count**, **Answer History Search**, **Copy Markdown**, and 1-click **Refinement Chips** (**Shorter**, **More detail**, **Add example**, **Simpler**).
+  - **Live Transcript Search** and **Timestamped Personal Session Notes** (`+ Note`) included in Markdown exports.
+  - **Show / Hide API key** toggles in Setup and **Export Practice Report…** (Markdown) in Practice mode.
+  - **Seamless Settings Migration**: Settings now save to `%LOCALAPPDATA%\ACES Ally\settings.json` and automatically import legacy `%LOCALAPPDATA%\ALLY\settings.json` on first run.
+  - **Refined Aces Intelligence Cobalt Theme** (`Dark`, `Light`, `High contrast`, and new **Aces Blue** Overlay accent).
 
 ## New in 2.1
 
@@ -160,7 +176,7 @@ Generate these without keys or network calls with `python -m tools.render_ui` (`
 | --- | --- |
 | ![Dark reading workspace](docs/screenshots/dark.png) | ![Light reading workspace](docs/screenshots/light.png) |
 
-[High contrast](docs/screenshots/high-contrast.png) · [Searchable settings](docs/screenshots/settings.png) · [Mini bar](docs/screenshots/mini-bar.png)
+[Startup splash](docs/screenshots/splash.png) · [Partnership Hub](docs/screenshots/partnership.png) · [High contrast](docs/screenshots/high-contrast.png) · [Searchable settings](docs/screenshots/settings.png) · [Mini bar](docs/screenshots/mini-bar.png)
 
 Still check on a real Windows display: 125/150/200% text and icon scaling; moving between monitors with different DPI; Windows light/dark and accessibility-contrast changes (including custom contrast colors); reduced-motion preferences; scrollbar/trackpad behavior; Mini bar placement/restoration and always-on-top without flicker; capture exclusion in actual meeting capture modes after each window transition. Offscreen tests verify themes/palette, presets and persistence, answer navigation, code copying, scroll pause/resume, transcript grouping and banners, but cannot validate physical monitor output or capture-tool behavior.
 

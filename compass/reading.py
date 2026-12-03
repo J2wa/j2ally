@@ -1,4 +1,4 @@
-"""Display-only answer history, Markdown rendering and turn navigation."""
+"""Display-only answer history, Markdown rendering, pinning, speak-time and turn navigation."""
 from dataclasses import dataclass
 import html
 import re
@@ -6,7 +6,7 @@ import re
 from PySide6.QtCore import Qt, Signal, QTimer, QEvent
 from PySide6.QtGui import QTextDocument, QTextCursor, QFont, QTextCharFormat, QColor
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QTextBrowser,
-                              QComboBox, QPushButton, QLabel, QCheckBox)
+                              QComboBox, QPushButton, QLabel, QCheckBox, QLineEdit)
 from .themes import document_style, COLORS
 
 
@@ -19,6 +19,25 @@ class AnswerEntry:
     turn: int | None = None
     scroll: int = 0
     follow: bool = True
+    pinned: bool = False
+    mode: str = "interview"
+
+
+def estimate_speak_meta(text: str) -> str:
+    """Return word count and estimated natural speaking duration (~145 wpm)."""
+    # Ignore fenced code blocks when estimating spoken delivery time.
+    spoken = re.sub(r"(?ms)^```[^\n]*\n.*?(?:^```\s*$|\Z)", " ", text or "")
+    words = re.findall(r"[\w']+", spoken)
+    count = len(words)
+    if not count:
+        return ""
+    seconds = max(1, round(count / 145.0 * 60.0))
+    if seconds >= 60:
+        mins, rem = divmod(seconds, 60)
+        duration = f"~{mins}m {rem:02d}s speak"
+    else:
+        duration = f"~{seconds}s speak"
+    return f"{count} words · {duration}"
 
 
 def key_points_first(text):
@@ -39,7 +58,6 @@ def key_points_first(text):
     first = sections[0] if sections[0] not in points else ''
     ordered = [first, *points, *(section for section in sections[1:] if section not in points)]
     return ''.join(ordered) if points else text
-
 
 
 class RichAnswer(QTextBrowser):
@@ -171,6 +189,7 @@ class RichAnswer(QTextBrowser):
 
 class AnswerWorkspace(QWidget):
     selectedTurn = Signal(object)
+    refineRequested = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -184,8 +203,31 @@ class AnswerWorkspace(QWidget):
         self.history = QComboBox(); self.history.setMinimumWidth(0)
         self.history.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.history.setMinimumContentsLength(10)
-        row.addWidget(self.previous); row.addWidget(self.history, 1); row.addWidget(self.next)
+        self.pin_btn = QPushButton("☆ Pin")
+        self.pin_btn.setObjectName("chip")
+        self.pin_btn.setToolTip("Pin this answer for quick review and highlight it in exports")
+        self.pin_btn.clicked.connect(self.toggle_pin)
+        row.addWidget(self.previous); row.addWidget(self.history, 1); row.addWidget(self.next); row.addWidget(self.pin_btn)
         layout.addLayout(row)
+
+        # History search bar (steps through matching entries without mutating history indices)
+        search_row = QHBoxLayout()
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Search answers…")
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.setMaximumWidth(260)
+        self.search_input.textChanged.connect(self.find_match)
+        self.search_input.returnPressed.connect(lambda: self.find_match(step=1))
+        self.search_count = QLabel("")
+        self.search_count.setObjectName("speakMeta")
+        self.speak_meta = QLabel("")
+        self.speak_meta.setObjectName("speakMeta")
+        search_row.addWidget(self.search_input)
+        search_row.addWidget(self.search_count)
+        search_row.addStretch()
+        search_row.addWidget(self.speak_meta)
+        layout.addLayout(search_row)
+
         self.context = QLabel("No answer yet"); self.context.setWordWrap(True)
         self.context.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.context)
@@ -200,6 +242,28 @@ class AnswerWorkspace(QWidget):
         self.browser = RichAnswer()
         self.browser.setMinimumHeight(120)
         layout.addWidget(self.browser, 1)
+
+        # Quick 1-click refinement chips
+        refine_row = QHBoxLayout()
+        refine_row.setSpacing(6)
+        refine_label = QLabel("Refine:")
+        refine_label.setObjectName("speakMeta")
+        refine_row.addWidget(refine_label)
+        self.refine_buttons = []
+        for label_text, instruction in (
+            ("Shorter", "Condense the response to a crisp 50–70 word answer keeping only the strongest point."),
+            ("More detail", "Expand the response with deeper explanation, concrete steps, and tradeoffs."),
+            ("Add example", "Strengthen the response with a grounded example from the provided context (or flag where to insert a real example)."),
+            ("Simpler", "Rewrite in simpler, plain, conversational language that is effortless to say out loud."),
+        ):
+            btn = QPushButton(label_text)
+            btn.setObjectName("chip")
+            btn.clicked.connect(lambda checked=False, inst=instruction: self.refineRequested.emit(inst))
+            refine_row.addWidget(btn)
+            self.refine_buttons.append(btn)
+        refine_row.addStretch()
+        layout.addLayout(refine_row)
+
         self.previous.clicked.connect(lambda: self.select(self.selected - 1))
         self.next.clicked.connect(lambda: self.select(self.selected + 1))
         self.history.currentIndexChanged.connect(self.select)
@@ -209,19 +273,51 @@ class AnswerWorkspace(QWidget):
         self.browser.followChanged.connect(lambda _: self.refresh_controls())
         self.refresh_controls()
 
+    def current_entry(self):
+        return self.entries[self.selected] if 0 <= self.selected < len(self.entries) else None
+
+    def toggle_pin(self):
+        entry = self.current_entry()
+        if not entry:
+            return
+        entry.pinned = not entry.pinned
+        prefix = "★ " if entry.pinned else ""
+        self.history.setItemText(self.selected, prefix + entry.question[:70])
+        self.refresh_controls()
+
+    def find_match(self, _text=None, step=0):
+        query = self.search_input.text().strip().casefold()
+        if not query:
+            self.search_count.setText("")
+            return
+        matches = [
+            i for i, e in enumerate(self.entries)
+            if query in e.question.casefold() or query in e.text.casefold()
+        ]
+        if not matches:
+            self.search_count.setText("0 matches")
+            return
+        if step and self.selected in matches:
+            target = matches[(matches.index(self.selected) + step) % len(matches)]
+        else:
+            target = matches[0]
+        self.search_count.setText(f"{matches.index(target) + 1}/{len(matches)}")
+        if target != self.selected:
+            self.select(target)
+
     def remember_position(self):
         if 0 <= self.selected < len(self.entries):
             entry = self.entries[self.selected]
             entry.scroll = self.browser.verticalScrollBar().value()
             entry.follow = self.browser.follow
 
-    def begin(self, epoch, question, turn=None):
+    def begin(self, epoch, question, turn=None, mode="interview"):
         self.active_epoch = epoch
-        self.entries.append(AnswerEntry(epoch, question, turn=turn))
+        self.entries.append(AnswerEntry(epoch, question, turn=turn, mode=mode))
         self.history.blockSignals(True)
         self.history.addItem(question[:70])
         self.history.blockSignals(False)
-        # Follow the current interview question; select() saves the previous reading
+        # Follow the current question; select() saves the previous reading
         # position so history remains available without another click for new answers.
         self.select(len(self.entries) - 1)
         self.refresh_controls()
@@ -233,6 +329,7 @@ class AnswerWorkspace(QWidget):
                 if index == self.selected:
                     self.browser.render(text)
                     self.context.setText(f"{entry.state.title()} · {entry.question}")
+                    self.speak_meta.setText(estimate_speak_meta(text))
                 self.refresh_controls()
                 return index == self.selected
         return False
@@ -246,6 +343,7 @@ class AnswerWorkspace(QWidget):
                 if index == self.selected:
                     self.browser.render(entry.text or 'Answer cancelled.')
                     self.context.setText('Cancelled · ' + entry.question)
+                    self.speak_meta.setText(estimate_speak_meta(entry.text))
         self.refresh_controls()
 
     def select(self, index):
@@ -262,6 +360,7 @@ class AnswerWorkspace(QWidget):
             self.browser.verticalScrollBar().setValue(entry.scroll)
             self.browser.updating = False
         self.context.setText(f"{entry.state.title()} · {entry.question}")
+        self.speak_meta.setText(estimate_speak_meta(entry.text))
         self.selectedTurn.emit(entry.turn)
         self.refresh_controls()
 
@@ -273,6 +372,12 @@ class AnswerWorkspace(QWidget):
     def refresh_controls(self):
         self.previous.setEnabled(self.selected > 0)
         self.next.setEnabled(0 <= self.selected < len(self.entries) - 1)
+        entry = self.current_entry()
+        self.pin_btn.setEnabled(entry is not None)
+        self.pin_btn.setText("★ Pinned" if (entry and entry.pinned) else "☆ Pin")
+        can_refine = bool(entry and entry.text.strip())
+        for btn in self.refine_buttons:
+            btn.setEnabled(can_refine)
         unseen = self.selected != len(self.entries) - 1
         self.jump_latest.setVisible(bool(self.entries) and (unseen or not self.browser.follow))
         codes = self.browser.code_blocks
@@ -295,6 +400,7 @@ class AnswerWorkspace(QWidget):
     def clear(self):
         self.entries.clear(); self.selected = -1; self.active_epoch = None
         self.history.clear(); self.browser.clear(); self.browser.source = ''; self.browser.code_blocks = []
+        self.search_input.clear(); self.search_count.setText(''); self.speak_meta.setText('')
         self.context.setText('No answer yet'); self.refresh_controls()
 
 
@@ -304,6 +410,8 @@ class TurnTranscript(QTextBrowser):
     def __init__(self):
         super().__init__()
         self.turns = []
+        self.notes = []
+        self.filter_query = ""
         self.open_turn = False
         self.current_turn = None
         self.setOpenLinks(False); self.setOpenExternalLinks(False)
@@ -316,6 +424,14 @@ class TurnTranscript(QTextBrowser):
     def setPlaceholderText(self, text):
         self._placeholder = text
         super().setPlaceholderText(text)
+
+    def set_filter(self, query: str):
+        self.filter_query = (query or "").strip().casefold()
+        self.refresh()
+
+    def append_note(self, stamp: str, text: str):
+        self.notes.append((stamp, text))
+        self.refresh()
 
     def appendPlainText(self, entry):
         match = re.match(r'\[(.*?)\]\s*(.*)', entry, re.S)
@@ -338,9 +454,16 @@ class TurnTranscript(QTextBrowser):
         bar = self.verticalScrollBar()
         follow, position = bar.value() >= bar.maximum() - 2, bar.value()
         rows = []
+        q = self.filter_query
         for i, (stamp, text) in enumerate(self.turns):
+            if q and q not in text.casefold() and q not in stamp.casefold():
+                continue
             responding = ' · Answering this turn' if i == self.current_turn else ''
             rows.append(f'<p><b>{html.escape(stamp)}{responding}</b><br>{html.escape(text)}<br><a href="ally-turn:{i}">Re-ask this turn</a></p><hr>')
+        for stamp, note in self.notes:
+            if q and q not in note.casefold():
+                continue
+            rows.append(f'<p><b>NOTE · {html.escape(stamp)}</b><br>{html.escape(note)}</p><hr>')
         self.setHtml(''.join(rows))
         bar.setValue(bar.maximum() if follow else position)
 
@@ -357,5 +480,5 @@ class TurnTranscript(QTextBrowser):
                 pass
 
     def clear(self):
-        self.turns.clear(); self.current_turn = None; self.open_turn = False
+        self.turns.clear(); self.notes.clear(); self.current_turn = None; self.open_turn = False
         super().clear()
