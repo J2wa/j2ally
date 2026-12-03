@@ -277,3 +277,48 @@ def test_ui_ghostly_stealth_resizing_presets_and_hide(monkeypatch, tmp_path):
     finally:
         w.closed = True
         w.close()
+
+
+def test_ui_audio_test_reentry_and_close_safety(monkeypatch, tmp_path):
+    import threading
+    from compass import ui
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(ui.MainWindow, "refresh_devices", lambda self: None)
+
+    app = QApplication.instance() or QApplication([])
+    w = ui.MainWindow(app)
+    gate = threading.Event()
+    calls = []
+    try:
+        w.on_done("devices", [SYS_DEV, MIC_DEV])
+        w.deepgram_key.setText("dg-key")
+
+        def blocking_run(self):
+            calls.append(self.source)
+            gate.wait(2.0)
+            return "Audio check passed" if self.source == "system" else ""
+
+        monkeypatch.setattr(LiveSession, "run", blocking_run)
+        w.test_audio()
+        first_session = w.test_session
+        # Re-invoking test_audio while already running must not overwrite test_session.
+        w.test_audio()
+        assert w.test_session is first_session
+
+        # Out-of-range meter values clamp cleanly.
+        w.on_event("test_level", 140)
+        w.on_event("test_mic_level", -10)
+        assert w.test_meter.value() == 100
+        assert w.mic_test_meter.value() == 0
+
+        # Closing while audio test is active must not raise on late worker events.
+        w.closed = True
+        w._emit_event("test_level", 50)
+        w.on_event("test_level", 25)
+        assert w.test_meter.value() == 100
+    finally:
+        gate.set()
+        w.closed = True
+        w.close()
+

@@ -25,32 +25,240 @@ def audio_module():
         raise CoachError("Windows audio component missing. Run Setup.cmd again.") from exc
 
 
-def list_devices(source="system") -> list[dict]:
-    pa = audio_module()
-    result = []
-    with pa.PyAudio() as p:
+class _PortAudioHost:
+    """Single-thread owner for all PortAudio / WASAPI control calls.
+
+    PortAudio's Pa_Initialize, Pa_Terminate, Pa_OpenStream, Pa_StopStream,
+    Pa_CloseStream, and device enumeration are NOT thread-safe, and Windows
+    WASAPI ties COM initialization/teardown to the thread that called
+    Pa_Initialize(). Running every PortAudio control call on one dedicated
+    thread with a reference-counted shared PyAudio instance eliminates
+    concurrent init/terminate races and cross-thread COM crashes during
+    simultaneous System + Microphone testing and live capture.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._tasks: queue.Queue = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._pa_mod = None
+        self._instance = None
+        self._active_streams = 0
+
+    def _ensure_thread(self):
+        with self._lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._loop,
+                    daemon=True,
+                    name="portaudio-host",
+                )
+                self._thread.start()
+
+    def _loop(self):
+        while True:
+            fn, done, box = self._tasks.get()
+            try:
+                box["value"] = fn()
+            except BaseException as exc:
+                box["error"] = exc
+            finally:
+                done.set()
+
+    def call(self, fn):
+        if threading.current_thread() is self._thread:
+            return fn()
+        self._ensure_thread()
+        done = threading.Event()
+        box: dict = {}
+        self._tasks.put((fn, done, box))
+        done.wait()
+        if "error" in box:
+            raise box["error"]
+        return box.get("value")
+
+    def _acquire_instance(self, pa):
+        if self._instance is not None and self._pa_mod is not pa and self._active_streams == 0:
+            self._terminate_instance()
+        if self._instance is None:
+            self._instance = pa.PyAudio()
+            self._pa_mod = pa
+        return self._instance
+
+    def _terminate_instance(self):
+        inst = self._instance
+        self._instance = None
+        self._pa_mod = None
+        if inst is not None:
+            try:
+                inst.terminate()
+            except Exception:
+                pass
+
+    def list_devices(self, pa, sources: tuple[str, ...]) -> list[dict]:
+        def _work():
+            if self._active_streams > 0 and self._instance is not None and self._pa_mod is pa:
+                return _enumerate_devices(self._instance, pa, sources)
+            # Re-initialize fresh when idle so newly plugged-in devices are discovered.
+            self._terminate_instance()
+            p = pa.PyAudio()
+            try:
+                return _enumerate_devices(p, pa, sources)
+            finally:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+
+        return self.call(_work)
+
+    def open_stream(self, pa, device: dict, callback):
+        def _work():
+            p = self._acquire_instance(pa)
+            try:
+                try:
+                    actual = p.get_device_info_by_index(device["index"])
+                except (OSError, ValueError, KeyError, IndexError) as exc:
+                    raise CoachError("Audio devices changed. Refresh devices and restart the coach.") from exc
+                if actual["name"] != device["name"]:
+                    raise CoachError("Audio devices changed. Refresh devices and restart the coach.")
+                try:
+                    stream = p.open(
+                        format=pa.paInt16,
+                        input=True,
+                        input_device_index=device["index"],
+                        channels=device["channels"],
+                        rate=device["rate"],
+                        frames_per_buffer=max(256, int(device["rate"]) // 20),
+                        stream_callback=callback,
+                    )
+                except OSError as exc:
+                    raise CoachError(
+                        f"Could not open audio device “{device['name']}”. Refresh devices or check Windows sound settings."
+                    ) from exc
+            except Exception:
+                if self._active_streams == 0:
+                    self._terminate_instance()
+                raise
+            self._active_streams += 1
+            return p, stream
+
+        return self.call(_work)
+
+    def close_stream(self, stream):
+        def _work():
+            if stream is not None:
+                try:
+                    if not hasattr(stream, "is_stopped") or not stream.is_stopped():
+                        stream.stop_stream()
+                except Exception:
+                    pass
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            self._active_streams = max(0, self._active_streams - 1)
+            if self._active_streams == 0:
+                self._terminate_instance()
+
+        self.call(_work)
+
+
+_audio_host = _PortAudioHost()
+
+
+def _enumerate_devices(p, pa, sources: tuple[str, ...]) -> list[dict]:
+    try:
+        default_loop = int(p.get_default_wasapi_loopback()["index"])
+    except (OSError, ValueError, KeyError, AttributeError):
+        default_loop = -1
+
+    wasapi_api_index = None
+    wasapi_default_mic = -1
+    wdmks_api_indices: set[int] = set()
+    pa_wasapi = getattr(pa, "paWASAPI", None)
+    if pa_wasapi is not None and hasattr(p, "get_host_api_info_by_type"):
         try:
-            default_loop = int(p.get_default_wasapi_loopback()["index"])
-        except (OSError, ValueError, KeyError):
-            default_loop = -1
+            wasapi_info = p.get_host_api_info_by_type(pa_wasapi)
+            wasapi_api_index = int(wasapi_info["index"])
+            wasapi_default_mic = int(wasapi_info.get("defaultInputDevice", -1))
+        except (OSError, ValueError, KeyError, TypeError):
+            wasapi_api_index = None
+    if hasattr(p, "get_host_api_info_generator"):
         try:
-            default_mic = int(p.get_default_input_device_info()["index"])
-        except (OSError, ValueError, KeyError):
-            default_mic = -1
-        for info in p.get_device_info_generator():
-            if int(info.get("maxInputChannels", 0)) < 1:
+            for api_info in p.get_host_api_info_generator():
+                if "WDM-KS" in str(api_info.get("name", "")).upper():
+                    wdmks_api_indices.add(int(api_info["index"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+    try:
+        default_mic = int(p.get_default_input_device_info()["index"])
+    except (OSError, ValueError, KeyError, AttributeError):
+        default_mic = -1
+
+    want_system = "system" in sources
+    want_mic = "microphone" in sources
+    system_devices: list[dict] = []
+    all_mics: list[tuple[int | None, dict]] = []
+
+    for info in p.get_device_info_generator():
+        if int(info.get("maxInputChannels", 0)) < 1:
+            continue
+        loopback = bool(info.get("isLoopbackDevice"))
+        if loopback:
+            if not want_system:
                 continue
-            loopback = bool(info.get("isLoopbackDevice"))
-            if loopback != (source == "system"):
-                continue
-            result.append({
-                "index": int(info["index"]), "name": info["name"],
+            system_devices.append({
+                "index": int(info["index"]),
+                "name": info["name"],
                 "rate": int(info["defaultSampleRate"]),
                 "channels": min(2, int(info["maxInputChannels"])),
-                "loopback": loopback,
-                "default": int(info["index"]) == (default_loop if loopback else default_mic),
+                "loopback": True,
+                "default": int(info["index"]) == default_loop,
             })
+        else:
+            if not want_mic:
+                continue
+            host_api = info.get("hostApi")
+            host_api_int = int(host_api) if host_api is not None else None
+            all_mics.append((
+                host_api_int,
+                {
+                    "index": int(info["index"]),
+                    "name": info["name"],
+                    "rate": int(info["defaultSampleRate"]),
+                    "channels": min(2, int(info["maxInputChannels"])),
+                    "loopback": False,
+                    "default": False,
+                },
+            ))
+
+    mic_devices: list[dict] = []
+    if want_mic and all_mics:
+        # Prefer WASAPI microphones so system loopback and mic share the same stable
+        # Windows audio subsystem and avoid duplicate MME/DirectSound/WDM-KS entries.
+        wasapi_mics = [d for api, d in all_mics if wasapi_api_index is not None and api == wasapi_api_index]
+        if wasapi_mics:
+            chosen_default = wasapi_default_mic if wasapi_default_mic >= 0 else default_mic
+            for d in wasapi_mics:
+                d["default"] = d["index"] == chosen_default
+            mic_devices = wasapi_mics
+        else:
+            # Exclude WDM-KS kernel-streaming endpoints which frequently fail or crash in shared mode.
+            safe_mics = [d for api, d in all_mics if api not in wdmks_api_indices]
+            chosen = safe_mics or [d for _, d in all_mics]
+            for d in chosen:
+                d["default"] = d["index"] == default_mic
+            mic_devices = chosen
+
+    result = system_devices + mic_devices
     return sorted(result, key=lambda d: (not d["loopback"], not d["default"], d["name"]))
+
+
+def list_devices(source="system") -> list[dict]:
+    pa = audio_module()
+    return _audio_host.list_devices(pa, (source,))
 
 
 def list_microphones():
@@ -58,8 +266,9 @@ def list_microphones():
 
 
 def list_all_devices() -> list[dict]:
-    """Return both system loopback and microphone devices in a single list."""
-    return list_devices("system") + list_devices("microphone")
+    """Return both system loopback and microphone devices in a single PortAudio pass."""
+    pa = audio_module()
+    return _audio_host.list_devices(pa, ("system", "microphone"))
 
 
 def deepgram_url(config: ApiConfig, device: dict) -> str:
@@ -73,53 +282,57 @@ def deepgram_url(config: ApiConfig, device: dict) -> str:
 
 
 class AudioCapture:
+    _closing: threading.Event | None = None
+
     def __init__(self, device: dict):
         self.device = device
         self.buffer: queue.Queue[bytes] = queue.Queue(maxsize=80)
         self.failed = threading.Event()
+        self._closing = threading.Event()
+        self._opened = False
         self.p = None
         self.stream = None
         self.pa = audio_module()
 
     def callback(self, data, _frames, _time_info, status):
-        if status:
-            self.failed.set()
+        closing = self._closing
+        if closing is not None and closing.is_set():
+            return None, getattr(self.pa, "paComplete", 1)
         try:
-            self.buffer.put_nowait(data)
+            if status:
+                self.failed.set()
+            if data:
+                self.buffer.put_nowait(data)
         except queue.Full:
             self.failed.set()
+        except Exception:
+            self.failed.set()
+            return None, getattr(self.pa, "paAbort", 2)
         return None, self.pa.paContinue
 
     def __enter__(self):
-        self.p = self.pa.PyAudio()
-        try:
-            actual = self.p.get_device_info_by_index(self.device["index"])
-            if actual["name"] != self.device["name"]:
-                raise CoachError("Audio devices changed. Refresh devices and restart the coach.")
-            self.stream = self.p.open(format=self.pa.paInt16, input=True,
-                                      input_device_index=self.device["index"],
-                                      channels=self.device["channels"], rate=self.device["rate"],
-                                      frames_per_buffer=max(256, self.device["rate"] // 20),
-                                      stream_callback=self.callback)
-        except Exception:
-            self.__exit__(None, None, None)
-            raise
+        self._closing.clear()
+        self.p, self.stream = _audio_host.open_stream(self.pa, self.device, self.callback)
+        self._opened = True
         return self
 
     def __exit__(self, *_args):
-        try:
-            if self.stream is not None:
-                self.stream.stop_stream()
-                self.stream.close()
-        finally:
-            if self.p is not None:
-                self.p.terminate()
+        if self._closing is not None:
+            self._closing.set()
+        if not self._opened:
+            return
+        self._opened = False
+        stream = self.stream
+        self.stream = None
+        self.p = None
+        _audio_host.close_stream(stream)
 
 
 def level(data: bytes) -> int:
-    if not data:
+    if not data or len(data) < 2:
         return 0
-    samples = struct.unpack(f"<{len(data) // 2}h", data)
+    count = len(data) // 2
+    samples = struct.unpack(f"<{count}h", data[:count * 2])
     rms = math.sqrt(sum(v * v for v in samples) / max(1, len(samples)))
     return min(100, int(rms / 32768 * 500))
 
@@ -227,11 +440,15 @@ class LiveSession:
                     if now - last_meter > 0.2:
                         self.emit("level", level(chunk))
                         last_meter = now
-                # Drain service finals for bounded time; retain the end of the last question.
-                closing.set()
+            # Stop hardware capture before draining Deepgram finals so PortAudio callbacks
+            # halt immediately rather than piling up during up to 2.5s of network flush.
+            closing.set()
+            try:
                 self.ws.send(json.dumps({"type": "Finalize"}))
                 self.ws.send(json.dumps({"type": "CloseStream"}))
-                remote_closed.wait(2.5)
+            except Exception:
+                pass
+            remote_closed.wait(2.5)
             if receiver_error:
                 raise receiver_error[0]
             return " ".join(committed)
@@ -241,7 +458,10 @@ class LiveSession:
         finally:
             finished.set()
             if self.ws is not None:
-                self.ws.close(timeout=1)
+                try:
+                    self.ws.close(timeout=1)
+                except Exception:
+                    pass
             if receiver is not None:
                 receiver.join(timeout=2)
 
@@ -275,9 +495,13 @@ class DualAudioSession:
             raise CoachError("Select a system audio output or microphone first.")
         if self.mic_device is None:
             self.system_session = LiveSession(self.config, self.system_device, self.emit, duration=self.duration, source="system")
+            if self.stop_event.is_set():
+                self.system_session.stop()
             return self.system_session.run()
         if self.system_device is None:
             self.mic_session = LiveSession(self.config, self.mic_device, self.emit, duration=self.duration, source="microphone")
+            if self.stop_event.is_set():
+                self.mic_session.stop()
             return self.mic_session.run()
 
         results: dict[str, str] = {"system": "", "mic": ""}
@@ -292,6 +516,9 @@ class DualAudioSession:
 
         self.system_session = LiveSession(self.config, self.system_device, emit_sys, duration=self.duration, source="system")
         self.mic_session = LiveSession(self.config, self.mic_device, emit_mic, duration=self.duration, source="microphone")
+        if self.stop_event.is_set():
+            self.system_session.stop()
+            self.mic_session.stop()
 
         def run_one(key: str, sess: LiveSession):
             try:

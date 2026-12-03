@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 
-from PySide6.QtCore import QBuffer, QIODevice, QEvent, QObject, QTimer, Qt, QUrl, Signal, QPropertyAnimation, QEasingCurve
+from PySide6.QtCore import QBuffer, QIODevice, QEvent, QObject, QTimer, Qt, QUrl, Signal, Slot, QPropertyAnimation, QEasingCurve
 from PySide6.QtGui import QDesktopServices, QFont, QIcon, QKeySequence, QShortcut, QAction, QActionGroup, QGuiApplication
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame,
@@ -47,6 +47,8 @@ from .audio import LiveSession, DualAudioSession, ContinuousSession, list_device
 from .hotkeys import GlobalHotkeyManager
 from .core import ApiConfig, CoachError, MAX_CONTEXT, Preflight, PromptContext, preferred_flash, build_prompt, list_google_models, read_context, safe_error, stream_google
 from .windows import decrypt_keys, encrypt_keys, set_capture_protection, set_click_through, set_taskbar_hidden
+
+_DEFAULT_LIST_DEVICES = list_devices
 
 
 STYLE = stylesheet("Dark")
@@ -133,9 +135,9 @@ class MainWindow(QMainWindow):
         self.resize(1380, 900)
         self.setMinimumSize(600, 520)
         self.bus = Bus(self)
-        self.bus.done.connect(self.on_done)
-        self.bus.failed.connect(self.on_failed)
-        self.bus.event.connect(self.on_event)
+        self.bus.done.connect(self.on_done, Qt.ConnectionType.QueuedConnection)
+        self.bus.failed.connect(self.on_failed, Qt.ConnectionType.QueuedConnection)
+        self.bus.event.connect(self.on_event, Qt.ConnectionType.QueuedConnection)
         self.busy: set[str] = set()
         self.latency = LatencyLog()
         self.turn_timing = None
@@ -1452,8 +1454,7 @@ class MainWindow(QMainWindow):
                 if session.is_expired():
                     session = ChatGPTAuthClient.refresh_session(session, transport=self.transport)
                     self.chatgpt_session = session
-                    if not self.closed:
-                        self.bus.event.emit("oauth_refreshed", session)
+                    self._emit_event("oauth_refreshed", session)
                 if session.access_token != config.auth_token:
                     return _replace(config, auth_token=session.access_token)
             elif config.provider == "gemini_oauth":
@@ -1463,8 +1464,7 @@ class MainWindow(QMainWindow):
                 if session.is_expired():
                     session = GoogleOAuthClient.refresh_session(session, transport=self.transport)
                     self.google_oauth_session = session
-                    if not self.closed:
-                        self.bus.event.emit("oauth_refreshed", session)
+                    self._emit_event("oauth_refreshed", session)
                 if session.access_token != config.auth_token:
                     return _replace(config, auth_token=session.access_token)
         return config
@@ -1584,6 +1584,30 @@ class MainWindow(QMainWindow):
         refined_q = f"{entry.question}\n\n[Refinement request: {instruction}]"
         self.generate(refined_q)
 
+    def _emit_event(self, kind, value):
+        if self.closed:
+            return
+        try:
+            self.bus.event.emit(kind, value)
+        except RuntimeError:
+            pass
+
+    def _emit_done(self, name, result):
+        if self.closed:
+            return
+        try:
+            self.bus.done.emit(name, result)
+        except RuntimeError:
+            pass
+
+    def _emit_failed(self, name, message):
+        if self.closed:
+            return
+        try:
+            self.bus.failed.emit(name, message)
+        except RuntimeError:
+            pass
+
     def launch(self, name, work):
         if name in self.busy:
             return
@@ -1594,14 +1618,12 @@ class MainWindow(QMainWindow):
         def run():
             try:
                 result = work()
-                if not self.closed:
-                    self.bus.done.emit(name, result)
+                self._emit_done(name, result)
             except Exception as exc:
-                if not self.closed:
-                    self.bus.failed.emit(
-                        name,
-                        safe_error(exc, config.google_key, config.active_secret(), config.deepgram_key),
-                    )
+                self._emit_failed(
+                    name,
+                    safe_error(exc, config.google_key, config.active_secret(), config.deepgram_key),
+                )
         threading.Thread(target=run, daemon=True, name=name).start()
 
     def _active_context_ready(self) -> bool:
@@ -1726,6 +1748,8 @@ class MainWindow(QMainWindow):
         self.preflight.clear_audio()
 
         def discover():
+            if list_devices is _DEFAULT_LIST_DEVICES:
+                return list(list_all_devices())
             devices = list(list_devices())
             try:
                 mics = list_devices("microphone")
@@ -1758,6 +1782,8 @@ class MainWindow(QMainWindow):
         self.launch("google_test", work)
 
     def test_audio(self, start_after=False):
+        if "audio_test" in self.busy or self.test_session is not None or self.session is not None:
+            return
         self.start_after_test = start_after
         config = self.config()
         device = self.devices.currentData()
@@ -1773,7 +1799,7 @@ class MainWindow(QMainWindow):
             self.audio_status.setText("Testing microphone for 4 seconds… speak clearly into your selected microphone.")
         self.test_meter.setValue(0)
         self.mic_test_meter.setValue(0)
-        emit = lambda k, v: self.bus.event.emit("test_" + k, v)
+        emit = lambda k, v: self._emit_event("test_" + k, v)
         if device and mic:
             self.test_session = DualAudioSession(config, device, mic, emit, duration=4)
         elif device:
@@ -1791,7 +1817,10 @@ class MainWindow(QMainWindow):
             return creds_sig, tested_devices, text
         self.launch("audio_test", work)
 
+    @Slot(str, object)
     def on_done(self, name, result):
+        if self.closed:
+            return
         if name.startswith("answer:"):
             epoch = int(name.split(":")[1])
             if epoch != self.answer_epoch:
@@ -1905,7 +1934,10 @@ class MainWindow(QMainWindow):
                 self.timer.start(adaptive_wait(self.pending_auto, self.speed.currentText()))
         self.update_ready()
 
+    @Slot(str, str)
     def on_failed(self, name, message):
+        if self.closed:
+            return
         if name.startswith("answer:"):
             if int(name.split(":")[1]) != self.answer_epoch:
                 return
@@ -1947,7 +1979,10 @@ class MainWindow(QMainWindow):
         self.footer.setText(message)
         self.update_ready()
 
+    @Slot(str, object)
     def on_event(self, kind, value):
+        if self.closed:
+            return
         if kind == "oauth_refreshed":
             if isinstance(value, AuthSession):
                 if value.provider == "chatgpt_subscription":
@@ -1973,9 +2008,9 @@ class MainWindow(QMainWindow):
             return
         if kind.startswith("test_"):
             if kind == "test_level":
-                self.test_meter.setValue(value)
+                self.test_meter.setValue(max(0, min(100, int(value))))
             elif kind == "test_mic_level":
-                self.mic_test_meter.setValue(value)
+                self.mic_test_meter.setValue(max(0, min(100, int(value))))
             elif kind == "test_interim":
                 self.audio_status.setText("Testing System… “" + str(value)[:220] + "”")
             elif kind == "test_mic_interim":
@@ -2147,9 +2182,9 @@ class MainWindow(QMainWindow):
         self.mic_level_value = 0
         self._prewarm_transport(config.provider)
         if mic is not None:
-            self.session = ContinuousSession(config, device, self.bus.event.emit, mic_device=mic)
+            self.session = ContinuousSession(config, device, self._emit_event, mic_device=mic)
         else:
-            self.session = ContinuousSession(config, device, self.bus.event.emit)
+            self.session = ContinuousSession(config, device, self._emit_event)
         self.started_at = time.monotonic()
         self.clock.start()
         self.stop_btn.setEnabled(True)
@@ -2282,16 +2317,14 @@ class MainWindow(QMainWindow):
                                        timing=lambda stage: self.latency.mark(timing, stage),
                                        enabled=fallback_enabled, models=models, attempts=timing.attempts,
                                        stream=streamer,
-                                       progress=lambda info: self.bus.event.emit("answer_recovery", (epoch, info)),
+                                       progress=lambda info: self._emit_event("answer_recovery", (epoch, info)),
                                        system_prompt=system_prompt)
-                if not self.closed:
-                    self.bus.done.emit(f"answer:{epoch}", (epoch, question, answer))
+                self._emit_done(f"answer:{epoch}", (epoch, question, answer))
             except Exception as exc:
-                if not self.closed:
-                    self.bus.failed.emit(
-                        f"answer:{epoch}",
-                        safe_error(exc, active_cfg.google_key, active_cfg.active_secret(), active_cfg.deepgram_key),
-                    )
+                self._emit_failed(
+                    f"answer:{epoch}",
+                    safe_error(exc, active_cfg.google_key, active_cfg.active_secret(), active_cfg.deepgram_key),
+                )
         threading.Thread(target=work, daemon=True, name=f"answer:{epoch}").start()
 
     def cancel_answer(self, suppress=True):
